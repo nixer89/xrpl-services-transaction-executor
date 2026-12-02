@@ -1,8 +1,9 @@
 import * as scheduler from 'node-schedule';
-import { Client, EscrowFinish, Wallet } from '@transia/xrpl';
+import { Client, EscrowFinish, Wallet } from 'xahau';
 import { DB } from './db';
 import * as config from './util/config';
 import { EscrowFinishDb } from './util/types';
+import { getValidatedTransactionResult } from './util/transaction';
 
 require('log-timestamp');
 
@@ -108,18 +109,19 @@ export class EscrowExecutor {
             if(apiToUse.isConnected)
                 await apiToUse.disconnect();
                 
-            if(!result || typeof(result.result.meta) === 'object' && result.result.meta.TransactionResult != "tesSUCCESS") {
-                if(result && typeof(result.result.meta) === 'object' && ("tecNO_TARGET" === result.result.meta.TransactionResult || "tecNO_PERMISSION" === result.result.meta.TransactionResult)) {
-                    //escrow does not exist anymore or cannot be finished (has condition or can only be cancelled)
-                    return Promise.resolve(true);
-                }
-                else if(!retry)
-                    return this.executeEscrowFinish(escrow, true);
-                else
-                    return Promise.resolve(false);
-            } else {
+            //only a validated transaction with a readable result code counts. Everything else is handled as 'not successful'
+            let transactionResult:string = getValidatedTransactionResult(result);
+
+            if("tesSUCCESS" === transactionResult) {
+                return Promise.resolve(true);
+            } else if("tecNO_TARGET" === transactionResult || "tecNO_PERMISSION" === transactionResult) {
+                //escrow does not exist anymore or cannot be finished (has condition or can only be cancelled)
                 return Promise.resolve(true);
             }
+            else if(!retry)
+                return this.executeEscrowFinish(escrow, true);
+            else
+                return Promise.resolve(false);
         } catch(err) {
             console.log(err);
             return Promise.resolve(false);

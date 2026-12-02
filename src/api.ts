@@ -1,10 +1,10 @@
 import { EscrowExecutor } from './escrowExecutor';
 import { EscrowFinishDb } from './util/types';
-import { Encode } from 'xrpl-tagged-address-codec';
+import { isValidClassicAddress } from 'xahau';
 
 require('log-timestamp');
 
-export async function registerRoutes(fastify, opts, next) {
+export async function registerRoutes(fastify, opts) {
 
     let escrowExecutor:EscrowExecutor = new EscrowExecutor();
     await escrowExecutor.init();
@@ -150,10 +150,6 @@ export async function registerRoutes(fastify, opts, next) {
             return -1;
         }
     });
-    
-    next()
-
-    return Promise.resolve();
 }
 
 //the backend sends the JSON as plain text. Accept this and also an already parsed JSON body
@@ -163,13 +159,10 @@ function parseBody(body: any): any {
 
 function isValidXRPAddress(account: string): boolean {
     try {
-      //console.log("encoding address: " + address);
-      let xAddress = Encode({account: account});
-      //console.log("xAddress: " + xAddress);
-      return xAddress && xAddress.length > 0;
+      //classic address with a valid checksum
+      return typeof account === 'string' && isValidClassicAddress(account);
     } catch(err) {
       //no valid address
-      //console.log("err encoding " + err);
       return false;
     }
   }

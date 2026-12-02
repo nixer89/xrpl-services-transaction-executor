@@ -1,4 +1,4 @@
-import { MongoClient, Collection, DeleteWriteOpResultObject } from 'mongodb';
+import { MongoClient, Collection, DeleteResult } from 'mongodb';
 import { EscrowFinishDb } from './util/types';
 
 require('log-timestamp');
@@ -20,7 +20,7 @@ export class DB {
         try {
             if((await this.escrowFinishCollection.find({account: escrow.account, sequence: escrow.sequence, testnet: escrow.testnet}).toArray()).length == 0) {
                 let insertResponse = await this.escrowFinishCollection.insertOne(escrow);
-                if(insertResponse.insertedCount == 1 && insertResponse.insertedId)
+                if(insertResponse.acknowledged && insertResponse.insertedId)
                     return {success: true};
                 else
                     return {success: false};
@@ -85,7 +85,7 @@ export class DB {
     async deleteEscrowFinish(account: string, sequence: number, testnet: boolean): Promise<boolean> {
         console.log("[DB]: deleteEscrowFinish: account: " + account + " and sequence: " + sequence + " and testnet: " + testnet);
         try {
-            let deleteResult:DeleteWriteOpResultObject = await this.escrowFinishCollection.deleteMany({account: account, sequence: sequence, testnet: testnet});
+            let deleteResult:DeleteResult = await this.escrowFinishCollection.deleteMany({account: account, sequence: sequence, testnet: testnet});
             console.log("deleteResult: " + JSON.stringify(deleteResult));
             return deleteResult && deleteResult.deletedCount >= 1;
         } catch(err) {
@@ -98,7 +98,7 @@ export class DB {
     async getNextOrLastEscrowRelease(sort: number): Promise<number> {
         try {
             //console.log("[DB]: getNextOrLastEscrowRelease");
-            let mongoResult:EscrowFinishDb[] = await this.escrowFinishCollection.find().sort({finishafter: sort}).toArray();
+            let mongoResult:EscrowFinishDb[] = await this.escrowFinishCollection.find().sort({finishafter: sort < 0 ? -1 : 1}).toArray();
 
             //console.log("result: " + JSON.stringify(mongoResult));
             if(mongoResult && mongoResult.length > 0)
@@ -126,7 +126,7 @@ export class DB {
     async getNewDbModel(collectionName: string): Promise<Collection<any>> {
         try {
             console.log("[DB]: connecting to mongo db with collection: " + collectionName +" and an schema");
-            let connection:MongoClient = await MongoClient.connect('mongodb://'+this.dbIp+':27017', { useNewUrlParser: true, useUnifiedTopology: true });
+            let connection:MongoClient = await MongoClient.connect('mongodb://'+this.dbIp+':27017');
             connection.on('error', ()=>{ console.log("[DB]: Connection to MongoDB could NOT be established") });
         
             if(connection) {
@@ -149,7 +149,7 @@ export class DB {
         try {
             console.log("ensureIndexes");
             //AllowedOrigins
-            if((await this.escrowFinishCollection.indexes).length>0)
+            if((await this.escrowFinishCollection.indexes()).length>0)
                 await this.escrowFinishCollection.dropIndexes();
 
             await this.escrowFinishCollection.createIndex({account: -1});
