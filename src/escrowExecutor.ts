@@ -4,6 +4,7 @@ import { DB } from './db';
 import * as config from './util/config';
 import { EscrowFinishDb } from './util/types';
 import { EscrowFinishOutcome, classifyEscrowFinishResult, getValidatedTransactionResult } from './util/transaction';
+import { toSequenceNumber } from './util/validation';
 import { walletFromSeed } from './util/wallet';
 
 require('log-timestamp');
@@ -11,7 +12,9 @@ require('log-timestamp');
 //result of one execution of a release job: what to do with the job + the transaction result (if there is one)
 interface EscrowFinishExecution {
     outcome: EscrowFinishOutcome,
-    transactionResult: string
+    transactionResult: string,
+    //set when the job failed before a transaction was submitted
+    error?: string
 }
 
 //no single release job is allowed to block the execution for longer than this
@@ -115,7 +118,7 @@ export class EscrowExecutor {
                     if(EscrowFinishOutcome.DONE === execution.outcome)
                         await this.db.deleteEscrowFinish(escrows[i].account, escrows[i].sequence, escrows[i].testnet);
                     else if(EscrowFinishOutcome.FAILED === execution.outcome)
-                        await this.handleFailedAttempt(escrows[i], execution.transactionResult);
+                        await this.handleFailedAttempt(escrows[i], execution.transactionResult || execution.error);
                 } catch(err) {
                     //one escrow must not stop the others
                     console.log("error executing escrow " + String(escrows[i].account).split("|")[0] + " with sequence " + escrows[i].sequence + ": " + (err && err.message ? err.message : JSON.stringify(err)));
@@ -160,6 +163,15 @@ export class EscrowExecutor {
         try {
             console.log("preparing escrow: " + JSON.stringify(escrow));
 
+            //old entries can have the sequence as string, but a transaction needs it as number.
+            //a job without a valid sequence can never be executed: failed attempt, no transaction and no second try
+            let offerSequence:number = toSequenceNumber(escrow.sequence);
+
+            if(offerSequence == null) {
+                console.log("the sequence of this escrow is not a valid number. No transaction submitted.");
+                return { outcome: EscrowFinishOutcome.FAILED, transactionResult: null, error: "invalid sequence" };
+            }
+
             let apiToUse:Client = !escrow.testnet ? this.api : this.api_test;
 
             if(!apiToUse.isConnected())
@@ -167,7 +179,7 @@ export class EscrowExecutor {
             
             let escrowFinish:EscrowFinish = {
                 Account: this.xrpl_address,
-                OfferSequence: escrow.sequence,
+                OfferSequence: offerSequence,
                 Owner: escrow.account,
                 TransactionType: 'EscrowFinish',
                 NetworkID: escrow.testnet ? 21338 : 21337
