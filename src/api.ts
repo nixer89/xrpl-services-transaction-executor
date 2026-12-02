@@ -16,7 +16,7 @@ export async function registerRoutes(fastify, opts, next) {
             return {success: false, error: true, message: "Please provide a body"};
         else {
             try {
-                let parsedBody:any = JSON.parse(request.body);
+                let parsedBody:any = parseBody(request.body);
 
                 if(!parsedBody.account || !parsedBody.sequence || !parsedBody.finishafter || (!parsedBody.testnet && parsedBody.testnet != false))
                     return { success : false, error: true, message: "Post body incomplete. Please provide 'account', 'sequence', 'finishafter' and 'testnet' properties"};
@@ -98,7 +98,7 @@ export async function registerRoutes(fastify, opts, next) {
         if(!request.body) {
             reply.code(500).send('Please provide a body. Calls without body are not allowed.');
         } else {
-            let parsedBody:any = JSON.parse(request.body);
+            let parsedBody:any = parseBody(request.body);
             if(!parsedBody.account) {
                 reply.code(500).send('Please provide a XRPL account. Calls without XRPL account are not allowed.');
             } else if(!isValidXRPAddress(parsedBody.account)) {
@@ -154,6 +154,11 @@ export async function registerRoutes(fastify, opts, next) {
     next()
 
     return Promise.resolve();
+}
+
+//the backend sends the JSON as plain text. Accept this and also an already parsed JSON body
+function parseBody(body: any): any {
+    return typeof body === 'string' ? JSON.parse(body) : body;
 }
 
 function isValidXRPAddress(account: string): boolean {
