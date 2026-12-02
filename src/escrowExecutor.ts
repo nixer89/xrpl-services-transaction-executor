@@ -4,6 +4,7 @@ import { DB } from './db';
 import * as config from './util/config';
 import { EscrowFinishDb } from './util/types';
 import { EscrowFinishOutcome, classifyEscrowFinishResult, getValidatedTransactionResult } from './util/transaction';
+import { isConnectionError } from './util/connection';
 import { toSequenceNumber } from './util/validation';
 import { walletFromSeed } from './util/wallet';
 import { Escrow } from 'xrpl/dist/npm/models/ledger';
@@ -24,7 +25,7 @@ const ESCROW_EXECUTION_TIMEOUT_MS:number = 10 * 60 * 1000;
 export class EscrowExecutor {
 
     server:string = 'wss://s2.ripple.com';
-    server_test:string ='wss://s.altnet.rippletest.net';
+    server_test:string ='wss://s.altnet.rippletest.net:51233';
     xrpl_address:string = config.XRPL_ADDRESS;
 
     api:Client;
@@ -228,7 +229,8 @@ export class EscrowExecutor {
                 return secondExecution;
         } catch(err) {
             console.log(err);
-            if(escrow && escrow.testnet) {
+            //a connection problem says nothing about the escrow: keep the job and try again with the next run, also on testnet
+            if(escrow && escrow.testnet && !isConnectionError(err)) {
                 console.log("Error executing escrow on testnet: " + JSON.stringify(err));
                 console.log("Skipping escrow on testnet!");
 
