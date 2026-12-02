@@ -31,6 +31,9 @@ export function validateConfig(): string[] {
 
     if(!EXECUTOR_API_KEY || EXECUTOR_API_KEY.length < 32)
         errors.push("EXECUTOR_API_KEY is not set or shorter than 32 characters");
+    else if(!/^[\x21-\x7e]+$/.test(EXECUTOR_API_KEY))
+        //the key is sent as http header. With other characters the header would never be equal to the key
+        errors.push("EXECUTOR_API_KEY has to consist of printable ASCII characters without spaces");
 
     if(!XRPL_ADDRESS)
         errors.push("XRPL_ADDRESS is not set");
