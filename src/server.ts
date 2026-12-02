@@ -57,15 +57,20 @@ const start = async () => {
         //the scheduler is already running at this point. Without the api nobody can add or remove jobs and nobody would notice it -> stop the whole process
         alertError("Server not started, could not listen on " + config.SERVER_HOST + ":" + config.SERVER_PORT + ": " + (err && err.message ? err.message : err));
         fastify.log.error(err);
-        process.exit(1);
+        exitWithError();
       }
 
     } catch (err) {
       alertError("Server not started: " + (err && err.message ? err.message : err));
       fastify.log.error(err);
-      //the logger opens and writes its file asynchronously. Give it the time for that before the process ends
-      setTimeout(() => process.exit(1), 500);
+      exitWithError();
     }
+}
+
+//ends the process with an error code. The logger opens and writes its file asynchronously (an exit before that fails with
+//'sonic boom is not ready yet'): give it the time for that before the process ends
+function exitWithError(): void {
+  setTimeout(() => process.exit(1), 500);
 }
 
 console.log("running server");
