@@ -4,6 +4,7 @@ import { isValidClassicAddress } from 'xahau';
 
 const ACCOUNT_FORMAT:RegExp = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
 const MAX_SEQUENCE:number = 4294967295; //UInt32
+const MIN_FINISH_AFTER:number = Date.UTC(2020, 0, 1);
 
 //classic account address: format and checksum. Nothing else is accepted, e.g. no 'address|memo' value
 export function isValidXRPAddress(account: any): boolean {
@@ -48,6 +49,14 @@ export function parseDate(value: any): Date {
     let date:Date = new Date(value);
 
     return isNaN(date.getTime()) ? null : date;
+}
+
+//release time of a job. Same as parseDate(), but dates before 2020 are not accepted: such a value is not a real release time
+//(e.g. seconds instead of milliseconds) and the job would be executed with the very next run
+export function parseFinishAfter(value: any): Date {
+    let date:Date = parseDate(value);
+
+    return date && date.getTime() >= MIN_FINISH_AFTER ? date : null;
 }
 
 //the backend sends the JSON as plain text. Accept this and also an already parsed JSON body.
