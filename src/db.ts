@@ -22,12 +22,21 @@ export class DB {
     async saveEscrow(escrow: EscrowFinishDb): Promise<any> {
         console.log("[DB]: saveEscrow:" + " escrow: " + JSON.stringify(escrow));
         try {
-            if((await this.escrowFinishCollection.find({account: escrow.account, sequence: escrow.sequence, testnet: escrow.testnet}).toArray()).length == 0) {
+            let existingEscrows:EscrowFinishDb[] = await this.escrowFinishCollection.find({account: escrow.account, sequence: escrow.sequence, testnet: escrow.testnet}).toArray();
+
+            if(existingEscrows.length == 0) {
                 let insertResponse = await this.escrowFinishCollection.insertOne(escrow);
                 if(insertResponse.acknowledged && insertResponse.insertedId)
                     return {success: true};
                 else
                     return {success: false};
+            } else if(existingEscrows.some(existingEscrow => existingEscrow.parked === true)) {
+                //the escrow was parked after too many failed attempts. Adding it again puts it back into the execution, with a new counter
+                let updateResult = await this.escrowFinishCollection.updateMany({account: escrow.account, sequence: escrow.sequence, testnet: escrow.testnet}, {$unset: {parked: "", parkedAt: "", failedAttempts: "", lastResult: ""}});
+                let rearmed:boolean = updateResult && updateResult.matchedCount >= 1;
+
+                console.log("escrow already in the system and parked. " + (rearmed ? "It is executed again with the next run." : "It could NOT be put back into the execution."));
+                return {success: rearmed};
             } else {
                 console.log("escrow already in the system!");
                 return {success: true}; //Escrow already in system

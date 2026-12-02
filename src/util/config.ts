@@ -19,8 +19,9 @@ export const MONGO_URL:string = process.env.MONGO_URL || ('mongodb://' + DB_IP +
 export const FASTIFY_LOG_FILE:string = process.env.FASTIFY_LOG_FILE || '/home/ubuntu/fastify-logs/fastify.log';
 
 //a release job is parked (kept in the database, but not executed anymore) after this number of failed attempts.
-//only attempts which came back with a transaction result are counted, connection problems are not
-export const MAX_FAILED_ATTEMPTS:number = process.env.MAX_FAILED_ATTEMPTS ? Number(process.env.MAX_FAILED_ATTEMPTS) : 24;
+//only attempts which came back with a transaction result are counted, connection problems are not.
+//one attempt is counted per run and there is a run every 5 minutes: 288 = about 24 hours
+export const MAX_FAILED_ATTEMPTS:number = process.env.MAX_FAILED_ATTEMPTS ? Number(process.env.MAX_FAILED_ATTEMPTS) : 288;
 
 //returns a list of configuration errors. The server must not start when this list is not empty
 export function validateConfig(): string[] {
