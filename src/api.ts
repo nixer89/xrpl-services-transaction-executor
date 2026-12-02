@@ -1,6 +1,6 @@
 import { EscrowExecutor } from './escrowExecutor';
 import { EscrowFinishDb } from './util/types';
-import { isValidSequence, isValidXRPAddress, parseDate, parseJsonBody, parseSequenceParam, parseTestnetParam } from './util/validation';
+import { isValidSequence, isValidXRPAddress, parseFinishAfter, parseJsonBody, parseSequenceParam, parseTestnetParam } from './util/validation';
 
 require('log-timestamp');
 
@@ -24,8 +24,8 @@ export async function registerRoutes(fastify, opts) {
                     return { success : false, error: true, message: "Invalid XRP Ledger account address. Can not accept your request."};
                 else if(!isValidSequence(parsedBody.sequence))
                     return { success : false, error: true, message: "Invalid 'sequence'. It has to be a positive integer number. Can not accept your request."};
-                else if(!parseDate(parsedBody.finishafter))
-                    return { success : false, error: true, message: "Invalid 'finishafter'. It has to be a valid date. Can not accept your request."};
+                else if(!parseFinishAfter(parsedBody.finishafter))
+                    return { success : false, error: true, message: "Invalid 'finishafter'. It has to be a valid date, not before 2020. Can not accept your request."};
                 else if(typeof parsedBody.testnet !== 'boolean')
                     return { success : false, error: true, message: "Invalid 'testnet'. It has to be true or false. Can not accept your request."};
                 else {
@@ -34,7 +34,7 @@ export async function registerRoutes(fastify, opts) {
                     let escrowFinish:EscrowFinishDb = {
                         account: parsedBody.account,
                         sequence: parsedBody.sequence,
-                        finishafter: parseDate(parsedBody.finishafter),
+                        finishafter: parseFinishAfter(parsedBody.finishafter),
                         testnet: parsedBody.testnet
                     };
                     

@@ -17,10 +17,12 @@ export function getValidatedTransactionResult(response: any): string {
 export function classifyEscrowFinishResult(transactionResult: string): EscrowFinishOutcome {
     if("tesSUCCESS" === transactionResult)
         return EscrowFinishOutcome.DONE;
-    else if("tecNO_TARGET" === transactionResult || "tecNO_PERMISSION" === transactionResult)
-        //escrow does not exist anymore or cannot be finished (has condition or can only be cancelled)
+    else if("tecNO_TARGET" === transactionResult)
+        //escrow does not exist anymore
         return EscrowFinishOutcome.DONE;
     else if(typeof(transactionResult) === 'string' && transactionResult.length > 0)
+        //every other result is a failed attempt. This includes 'tecNO_PERMISSION': the escrow can not be finished at the moment
+        //(release time not reached on the ledger yet, or it has a condition). It is tried again and parked when it never works
         return EscrowFinishOutcome.FAILED;
     else
         return EscrowFinishOutcome.UNKNOWN;
