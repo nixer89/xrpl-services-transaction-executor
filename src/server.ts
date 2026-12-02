@@ -1,6 +1,7 @@
 import * as apiRoute from './api';
 import * as config from './util/config';
 import { backendOnlyHook } from './util/security';
+import { alertError } from './util/alert';
 
 require('log-timestamp');
 
@@ -8,8 +9,8 @@ require('log-timestamp');
 const configErrors:string[] = config.validateConfig();
 
 if(configErrors.length > 0) {
-  configErrors.forEach(error => console.log("CONFIG ERROR: " + error));
-  console.log("Server not started. Please fix the configuration (environment variables).");
+  configErrors.forEach(error => alertError("CONFIG ERROR: " + error));
+  alertError("Server not started. Please fix the configuration (environment variables).");
   process.exit(1);
 }
 
@@ -57,7 +58,7 @@ const start = async () => {
       }
 
     } catch (err) {
-      console.log("Server not started: " + (err && err.message ? err.message : err));
+      alertError("Server not started: " + (err && err.message ? err.message : err));
       fastify.log.error(err);
       //the logger opens and writes its file asynchronously. Give it the time for that before the process ends
       setTimeout(() => process.exit(1), 500);
