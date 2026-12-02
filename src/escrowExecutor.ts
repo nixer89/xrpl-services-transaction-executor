@@ -17,6 +17,12 @@ interface EscrowFinishExecution {
     error?: string
 }
 
+//one release job while it is executed: the connection it works with, and if the run has stopped waiting for it
+interface EscrowFinishJob {
+    client: Client,
+    abandoned: boolean
+}
+
 //no single release job is allowed to block the execution for longer than this
 const ESCROW_EXECUTION_TIMEOUT_MS:number = 10 * 60 * 1000;
 
@@ -31,6 +37,7 @@ export class EscrowExecutor {
     db:DB = new DB();
     wallet:Wallet;
     executionRunning:boolean = false;
+    executionTimeoutMs:number = ESCROW_EXECUTION_TIMEOUT_MS;
 
     public async init() {
 
@@ -113,7 +120,17 @@ export class EscrowExecutor {
 
             for(let i = 0; i < escrows.length; i++) {
                 try {
-                    let execution:EscrowFinishExecution = await this.withTimeout(this.executeEscrowFinish(escrows[i]), ESCROW_EXECUTION_TIMEOUT_MS);
+                    //the job keeps the connection it started with until it ends
+                    let job:EscrowFinishJob = { client: !escrows[i].testnet ? this.api : this.api_test, abandoned: false };
+                    let execution:EscrowFinishExecution = await this.withTimeout(this.executeEscrowFinish(escrows[i], job), this.executionTimeoutMs);
+
+                    if(!execution) {
+                        //no result in time: the run goes on without this job. It stays in the database and is tried again with the next run
+                        job.abandoned = true;
+                        this.replaceClient(escrows[i], job.client);
+                        console.log("no result after " + (this.executionTimeoutMs/1000) + " seconds for escrow " + String(escrows[i].account).split("|")[0] + " with sequence " + escrows[i].sequence + ". Not waiting for it anymore, the next jobs get a new connection.");
+                        continue;
+                    }
 
                     if(EscrowFinishOutcome.DONE === execution.outcome)
                         await this.db.deleteEscrowFinish(escrows[i].account, escrows[i].sequence, escrows[i].testnet);
@@ -149,17 +166,36 @@ export class EscrowExecutor {
         }
     }
 
+    //resolves with null when the promise has no result after the given time
     private withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
         let timer:NodeJS.Timeout;
 
-        let timeout:Promise<T> = new Promise<T>((resolve, reject) => {
-            timer = setTimeout(() => reject(new Error("no result after " + (timeoutMs/1000) + " seconds")), timeoutMs);
+        let timeout:Promise<T> = new Promise<T>(resolve => {
+            timer = setTimeout(() => resolve(null), timeoutMs);
         });
 
         return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
     }
 
-    private async executeEscrowFinish(escrow: EscrowFinishDb, retry?: boolean): Promise<EscrowFinishExecution> {
+    //a job which is not waited for anymore still works with its connection and closes it when it ends, at any later time.
+    //the following jobs must not share this connection: they get a new one and the old one is closed
+    private replaceClient(escrow: EscrowFinishDb, oldClient: Client): void {
+        if(!escrow.testnet) {
+            if(this.api === oldClient)
+                this.api = new Client(this.server);
+        } else {
+            if(this.api_test === oldClient)
+                this.api_test = new Client(this.server_test);
+        }
+
+        try {
+            oldClient.disconnect().catch(() => { /* the old connection is not used anymore */ });
+        } catch(err) {
+            //the old connection is not used anymore
+        }
+    }
+
+    private async executeEscrowFinish(escrow: EscrowFinishDb, job: EscrowFinishJob, retry?: boolean): Promise<EscrowFinishExecution> {
         try {
             console.log("preparing escrow: " + JSON.stringify(escrow));
 
@@ -172,10 +208,18 @@ export class EscrowExecutor {
                 return { outcome: EscrowFinishOutcome.FAILED, transactionResult: null, error: "invalid sequence" };
             }
 
-            let apiToUse:Client = !escrow.testnet ? this.api : this.api_test;
+            let apiToUse:Client = job.client;
 
             if(!apiToUse.isConnected())
                 await apiToUse.connect();
+
+            //the run does not wait for this job anymore: nothing is submitted
+            if(job.abandoned) {
+                if(apiToUse.isConnected())
+                    await apiToUse.disconnect();
+
+                return { outcome: EscrowFinishOutcome.UNKNOWN, transactionResult: null };
+            }
             
             let escrowFinish:EscrowFinish = {
                 Account: this.xrpl_address,
@@ -196,11 +240,11 @@ export class EscrowExecutor {
             let transactionResult:string = getValidatedTransactionResult(result);
             let execution:EscrowFinishExecution = { outcome: classifyEscrowFinishResult(transactionResult), transactionResult: transactionResult };
 
-            if(EscrowFinishOutcome.DONE === execution.outcome || retry)
+            if(EscrowFinishOutcome.DONE === execution.outcome || retry || job.abandoned)
                 return execution;
 
             //not successful: try it a second time right away
-            let secondExecution:EscrowFinishExecution = await this.executeEscrowFinish(escrow, true);
+            let secondExecution:EscrowFinishExecution = await this.executeEscrowFinish(escrow, job, true);
 
             //the run counts as failed attempt when at least one of the two transactions came back with a failure code
             if(EscrowFinishOutcome.UNKNOWN === secondExecution.outcome && EscrowFinishOutcome.FAILED === execution.outcome)
