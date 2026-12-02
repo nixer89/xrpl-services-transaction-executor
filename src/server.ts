@@ -14,10 +14,12 @@ if(configErrors.length > 0) {
 }
 
 const fastify = require('fastify')({
+  //the routes are registered after the database is connected. Wait longer than the database driver does (30 seconds) to get its error message
+  pluginTimeout: 60000,
   logger: {
     //level: 'warn',
     level: 'info',
-    file: '/home/ubuntu/fastify-logs/fastify.log' // Will use pino.destination()
+    file: config.FASTIFY_LOG_FILE // Will use pino.destination()
   }
 });
 
@@ -55,8 +57,10 @@ const start = async () => {
       }
 
     } catch (err) {
+      console.log("Server not started: " + (err && err.message ? err.message : err));
       fastify.log.error(err);
-      process.exit(1);
+      //the logger opens and writes its file asynchronously. Give it the time for that before the process ends
+      setTimeout(() => process.exit(1), 500);
     }
 }
 

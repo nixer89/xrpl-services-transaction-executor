@@ -1,16 +1,20 @@
 import { MongoClient, Collection, DeleteResult } from 'mongodb';
 import { EscrowFinishDb } from './util/types';
+import * as config from './util/config';
 
 require('log-timestamp');
 
 export class DB {
-    dbIp = process.env.DB_IP || "127.0.0.1"
 
     escrowFinishCollection:Collection<EscrowFinishDb> = null;
 
     async initDb(from: string): Promise<void> {
         console.log("init mongodb from: " + from);
         this.escrowFinishCollection = await this.getNewDbModel("EscrowFinish");
+
+        //never continue without a database
+        if(!this.escrowFinishCollection)
+            throw new Error("Connection to MongoDB could not be established");
         
         return Promise.resolve();
     }
@@ -53,7 +57,8 @@ export class DB {
     async getEscrowFinishByAccount(account: string, testnet: boolean, xahau?: boolean): Promise<EscrowFinishDb[]> {
         try {
             //console.log("[DB]: getEscrowFinishByAccount: account: " + account);
-            let mongoResult:EscrowFinishDb[] = await this.escrowFinishCollection.find({account: account, testnet: testnet}).sort({finishafter: -1}).toArray();
+            //the fields which are only used by the executor are not part of the api response
+            let mongoResult:EscrowFinishDb[] = await this.escrowFinishCollection.find({account: account, testnet: testnet}, {projection: {failedAttempts: 0, lastResult: 0, parked: 0, parkedAt: 0}}).sort({finishafter: -1}).toArray();
 
             if(mongoResult)
                 return mongoResult;
@@ -69,7 +74,8 @@ export class DB {
     async getEscrowFinishByDates(startDate:Date, endDate:Date): Promise<EscrowFinishDb[]> {
         try {
             //console.log("[DB]: getEscrowFinishByDates: startDate: " + startDate.toLocaleString() + " endDate: " + endDate.toLocaleString());
-            let mongoResult:EscrowFinishDb[] = await this.escrowFinishCollection.find({$and: [ {finishafter: {$gte: startDate}}, {finishafter: {$lt: endDate}}]}).sort({finishafter: -1}).toArray();
+            //parked escrows are not executed anymore
+            let mongoResult:EscrowFinishDb[] = await this.escrowFinishCollection.find({$and: [ {finishafter: {$gte: startDate}}, {finishafter: {$lt: endDate}}, {parked: {$ne: true}}]}).sort({finishafter: -1}).toArray();
 
             if(mongoResult)
                 return mongoResult;
@@ -95,10 +101,30 @@ export class DB {
         }
     }
 
+    //stores the number of failed attempts and the last transaction result. 'park' takes the escrow out of the execution
+    async setFailedAttempts(account: string, sequence: number, testnet: boolean, failedAttempts: number, lastResult: string, park: boolean): Promise<boolean> {
+        try {
+            let fieldsToSet:any = {failedAttempts: failedAttempts, lastResult: lastResult};
+
+            if(park) {
+                fieldsToSet.parked = true;
+                fieldsToSet.parkedAt = new Date();
+            }
+
+            let updateResult = await this.escrowFinishCollection.updateMany({account: account, sequence: sequence, testnet: testnet}, {$set: fieldsToSet});
+            return updateResult && updateResult.matchedCount >= 1;
+        } catch(err) {
+            console.log("[DB]: error setFailedAttempts");
+            console.log(JSON.stringify(err));
+            return false;
+        }
+    }
+
     async getNextOrLastEscrowRelease(sort: number): Promise<number> {
         try {
             //console.log("[DB]: getNextOrLastEscrowRelease");
-            let mongoResult:EscrowFinishDb[] = await this.escrowFinishCollection.find().sort({finishafter: sort < 0 ? -1 : 1}).toArray();
+            //only the first escrow in the sort order is needed. parked escrows have no release
+            let mongoResult:EscrowFinishDb[] = await this.escrowFinishCollection.find({parked: {$ne: true}}).sort({finishafter: sort < 0 ? -1 : 1}).limit(1).toArray();
 
             //console.log("result: " + JSON.stringify(mongoResult));
             if(mongoResult && mongoResult.length > 0)
@@ -126,7 +152,7 @@ export class DB {
     async getNewDbModel(collectionName: string): Promise<Collection<any>> {
         try {
             console.log("[DB]: connecting to mongo db with collection: " + collectionName +" and an schema");
-            let connection:MongoClient = await MongoClient.connect('mongodb://'+this.dbIp+':27017');
+            let connection:MongoClient = await MongoClient.connect(config.MONGO_URL);
             connection.on('error', ()=>{ console.log("[DB]: Connection to MongoDB could NOT be established") });
         
             if(connection) {
@@ -140,7 +166,8 @@ export class DB {
             else
                 return null;
         } catch(err) {
-            console.log(err);
+            //only name and message are printed, not the whole error object with the details of the connection
+            console.log("[DB]: error connecting to MongoDB: " + (err && err.name ? err.name : "unknown error") + (err && err.message ? ": " + err.message : ""));
             return null;
         }
     }
@@ -148,12 +175,10 @@ export class DB {
     async ensureIndexes(): Promise<void> {
         try {
             console.log("ensureIndexes");
-            //AllowedOrigins
-            if((await this.escrowFinishCollection.indexes()).length>0)
-                await this.escrowFinishCollection.dropIndexes();
-
+            //existing indexes are kept. createIndex does nothing when the index is already there
             await this.escrowFinishCollection.createIndex({account: -1});
             await this.escrowFinishCollection.createIndex({finishafter: -1});
+            await this.escrowFinishCollection.createIndex({account: 1, sequence: 1, testnet: 1});
 
         } catch(err) {
             console.log("ERR creating indexes");

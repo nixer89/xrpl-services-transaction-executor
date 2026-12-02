@@ -3,9 +3,18 @@ import { Client, EscrowFinish, Wallet } from 'xahau';
 import { DB } from './db';
 import * as config from './util/config';
 import { EscrowFinishDb } from './util/types';
-import { getValidatedTransactionResult } from './util/transaction';
+import { EscrowFinishOutcome, classifyEscrowFinishResult, getValidatedTransactionResult } from './util/transaction';
 
 require('log-timestamp');
+
+//result of one execution of a release job: what to do with the job + the transaction result (if there is one)
+interface EscrowFinishExecution {
+    outcome: EscrowFinishOutcome,
+    transactionResult: string
+}
+
+//no single release job is allowed to block the execution for longer than this
+const ESCROW_EXECUTION_TIMEOUT_MS:number = 10 * 60 * 1000;
 
 export class EscrowExecutor {
 
@@ -17,6 +26,7 @@ export class EscrowExecutor {
     api_test:Client;
     db:DB = new DB();
     wallet:Wallet;
+    executionRunning:boolean = false;
 
     public async init() {
 
@@ -68,24 +78,78 @@ export class EscrowExecutor {
     }
 
     private async loadEscrowsFromDbAndExecute(): Promise<void> {
-        //load escrows which had to be executed within the last our and execute them now
-        let startDate:Date = new Date(0);
-
-        let endDate:Date = new Date();
-        endDate.setMinutes(endDate.getMinutes()-5);
-
-        let escrows:EscrowFinishDb[] = await this.db.getEscrowFinishByDates(startDate, endDate);
-
-        for(let i = 0; i < escrows.length; i++) {
-            let success = await this.executeEscrowFinish(escrows[i]);
-            if(success)
-                await this.db.deleteEscrowFinish(escrows[i].account, escrows[i].sequence, escrows[i].testnet);
+        //one execution can take longer than the time between two schedules. Never run two of them in parallel
+        if(this.executionRunning) {
+            console.log("previous escrow execution is still running. Skipping this run.");
+            return;
         }
 
-        return Promise.resolve();
+        this.executionRunning = true;
+
+        try {
+            //load escrows which had to be executed within the last our and execute them now
+            let startDate:Date = new Date(0);
+
+            let endDate:Date = new Date();
+            endDate.setMinutes(endDate.getMinutes()-5);
+
+            let escrows:EscrowFinishDb[] = await this.db.getEscrowFinishByDates(startDate, endDate);
+
+            if(!escrows) {
+                //database error. The next scheduled run tries again
+                console.log("could not load the escrows from the database. Trying again with the next run.");
+                return;
+            }
+
+            for(let i = 0; i < escrows.length; i++) {
+                try {
+                    let execution:EscrowFinishExecution = await this.withTimeout(this.executeEscrowFinish(escrows[i]), ESCROW_EXECUTION_TIMEOUT_MS);
+
+                    if(EscrowFinishOutcome.DONE === execution.outcome)
+                        await this.db.deleteEscrowFinish(escrows[i].account, escrows[i].sequence, escrows[i].testnet);
+                    else if(EscrowFinishOutcome.FAILED === execution.outcome)
+                        await this.handleFailedAttempt(escrows[i], execution.transactionResult);
+                } catch(err) {
+                    //one escrow must not stop the others
+                    console.log("error executing escrow " + String(escrows[i].account).split("|")[0] + " with sequence " + escrows[i].sequence + ": " + (err && err.message ? err.message : JSON.stringify(err)));
+                }
+            }
+        } catch(err) {
+            console.log("error in escrow execution run: " + (err && err.message ? err.message : JSON.stringify(err)));
+        } finally {
+            this.executionRunning = false;
+        }
     }
 
-    private async executeEscrowFinish(escrow: EscrowFinishDb, retry?: boolean): Promise<boolean> {
+    //only executions which came back with a failed transaction result are counted (no connection errors).
+    //after MAX_FAILED_ATTEMPTS the escrow is parked: it stays in the database but is not executed anymore
+    private async handleFailedAttempt(escrow: EscrowFinishDb, transactionResult: string): Promise<void> {
+        let failedAttempts:number = (Number.isInteger(escrow.failedAttempts) && escrow.failedAttempts > 0 ? escrow.failedAttempts : 0) + 1;
+        let park:boolean = failedAttempts >= config.MAX_FAILED_ATTEMPTS;
+
+        let stored:boolean = await this.db.setFailedAttempts(escrow.account, escrow.sequence, escrow.testnet, failedAttempts, transactionResult, park);
+
+        if(park) {
+            let escrowInfo:string = "account: " + escrow.account.split("|")[0] + " | sequence: " + escrow.sequence + " | testnet: " + escrow.testnet + " | finishafter: " + (escrow.finishafter instanceof Date ? escrow.finishafter.toISOString() : escrow.finishafter) + " | last result: " + transactionResult;
+
+            if(stored)
+                console.log("ALERT: escrow release PARKED after " + failedAttempts + " failed attempts. It will not be executed anymore. " + escrowInfo);
+            else
+                console.log("ALERT: escrow release has " + failedAttempts + " failed attempts but could NOT be parked in the database. " + escrowInfo);
+        }
+    }
+
+    private withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+        let timer:NodeJS.Timeout;
+
+        let timeout:Promise<T> = new Promise<T>((resolve, reject) => {
+            timer = setTimeout(() => reject(new Error("no result after " + (timeoutMs/1000) + " seconds")), timeoutMs);
+        });
+
+        return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+    }
+
+    private async executeEscrowFinish(escrow: EscrowFinishDb, retry?: boolean): Promise<EscrowFinishExecution> {
         try {
             console.log("preparing escrow: " + JSON.stringify(escrow));
 
@@ -106,25 +170,27 @@ export class EscrowExecutor {
             let result = await apiToUse.submitAndWait(escrowFinish, {autofill: true, wallet: this.wallet});
             console.log("submitting result: " + JSON.stringify(result));
 
-            if(apiToUse.isConnected)
+            if(apiToUse.isConnected())
                 await apiToUse.disconnect();
                 
             //only a validated transaction with a readable result code counts. Everything else is handled as 'not successful'
             let transactionResult:string = getValidatedTransactionResult(result);
+            let execution:EscrowFinishExecution = { outcome: classifyEscrowFinishResult(transactionResult), transactionResult: transactionResult };
 
-            if("tesSUCCESS" === transactionResult) {
-                return Promise.resolve(true);
-            } else if("tecNO_TARGET" === transactionResult || "tecNO_PERMISSION" === transactionResult) {
-                //escrow does not exist anymore or cannot be finished (has condition or can only be cancelled)
-                return Promise.resolve(true);
-            }
-            else if(!retry)
-                return this.executeEscrowFinish(escrow, true);
+            if(EscrowFinishOutcome.DONE === execution.outcome || retry)
+                return execution;
+
+            //not successful: try it a second time right away
+            let secondExecution:EscrowFinishExecution = await this.executeEscrowFinish(escrow, true);
+
+            //the run counts as failed attempt when at least one of the two transactions came back with a failure code
+            if(EscrowFinishOutcome.UNKNOWN === secondExecution.outcome && EscrowFinishOutcome.FAILED === execution.outcome)
+                return execution;
             else
-                return Promise.resolve(false);
+                return secondExecution;
         } catch(err) {
             console.log(err);
-            return Promise.resolve(false);
+            return { outcome: EscrowFinishOutcome.UNKNOWN, transactionResult: null };
         }
     }
 
