@@ -7,6 +7,11 @@ export const SERVER_PORT:number = process.env.SERVER_PORT ? Number(process.env.S
 //shared key between the backend and this service. The backend sends it in the 'x-executor-key' header
 export const EXECUTOR_API_KEY:string = process.env.EXECUTOR_API_KEY;
 
+//wallet which signs the EscrowFinish transactions. Both values are required, there is no default.
+//XRPL_SECRET is the seed of XRPL_ADDRESS, or the seed of a regular key which is set on XRPL_ADDRESS
+export const XRPL_ADDRESS:string = process.env.XRPL_ADDRESS;
+export const XRPL_SECRET:string = process.env.XRPL_SECRET;
+
 //returns a list of configuration errors. The server must not start when this list is not empty
 export function validateConfig(): string[] {
     let errors:string[] = [];
@@ -16,6 +21,14 @@ export function validateConfig(): string[] {
 
     if(!EXECUTOR_API_KEY || EXECUTOR_API_KEY.length < 32)
         errors.push("EXECUTOR_API_KEY is not set or shorter than 32 characters");
+
+    if(!XRPL_ADDRESS)
+        errors.push("XRPL_ADDRESS is not set");
+    else if(!/^r[1-9A-HJ-NP-Za-km-z]{24,34}$/.test(XRPL_ADDRESS))
+        errors.push("XRPL_ADDRESS is not a valid account address");
+
+    if(!XRPL_SECRET)
+        errors.push("XRPL_SECRET is not set");
 
     return errors;
 }
