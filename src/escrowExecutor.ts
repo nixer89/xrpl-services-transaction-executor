@@ -4,6 +4,7 @@ import { DB } from './db';
 import * as config from './util/config';
 import { EscrowFinishDb } from './util/types';
 import { EscrowFinishOutcome, classifyEscrowFinishResult, getValidatedTransactionResult } from './util/transaction';
+import { walletFromSeed } from './util/wallet';
 import { Escrow } from 'xrpl/dist/npm/models/ledger';
 
 require('log-timestamp');
@@ -32,6 +33,12 @@ export class EscrowExecutor {
     public async init() {
 
         this.wallet = this.createWallet();
+
+        //the address is public information. It shows right away if the configured seed is the expected one
+        console.log("the signing key belongs to the account " + this.wallet.classicAddress);
+
+        if(this.wallet.classicAddress !== this.xrpl_address)
+            console.log("INFO: the signing key does not belong to XRPL_ADDRESS (" + this.xrpl_address + "). The transactions of XRPL_ADDRESS are signed with it as regular key.");
     
         this.api = new Client(this.server);
         this.api_test = new Client(this.server_test);
@@ -59,7 +66,7 @@ export class EscrowExecutor {
 
     private createWallet(): Wallet {
         try {
-            return Wallet.fromSeed(config.XRPL_SECRET);
+            return walletFromSeed(config.XRPL_SECRET);
         } catch(err) {
             //neither the value nor the original error is logged
             throw new Error("XRPL_SECRET is not a valid seed");
