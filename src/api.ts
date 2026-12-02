@@ -1,6 +1,6 @@
 import { EscrowExecutor } from './escrowExecutor';
 import { EscrowFinishDb } from './util/types';
-import { isValidClassicAddress } from 'xrpl';
+import { isValidSequence, isValidXRPAddress, parseDate, parseJsonBody, parseSequenceParam, parseTestnetParam } from './util/validation';
 
 require('log-timestamp');
 
@@ -16,19 +16,25 @@ export async function registerRoutes(fastify, opts) {
             return {success: false, error: true, message: "Please provide a body"};
         else {
             try {
-                let parsedBody:any = parseBody(request.body);
+                let parsedBody:any = parseJsonBody(request.body);
 
-                if(!parsedBody.account || !parsedBody.sequence || !parsedBody.finishafter || (!parsedBody.testnet && parsedBody.testnet != false))
+                if(!parsedBody || !parsedBody.account || !parsedBody.sequence || !parsedBody.finishafter || (!parsedBody.testnet && parsedBody.testnet != false))
                     return { success : false, error: true, message: "Post body incomplete. Please provide 'account', 'sequence', 'finishafter' and 'testnet' properties"};
                 else if(!isValidXRPAddress(parsedBody.account))
                     return { success : false, error: true, message: "Invalid XRP Ledger account address. Can not accept your request."};
+                else if(!isValidSequence(parsedBody.sequence))
+                    return { success : false, error: true, message: "Invalid 'sequence'. It has to be a positive integer number. Can not accept your request."};
+                else if(!parseDate(parsedBody.finishafter))
+                    return { success : false, error: true, message: "Invalid 'finishafter'. It has to be a valid date. Can not accept your request."};
+                else if(typeof parsedBody.testnet !== 'boolean')
+                    return { success : false, error: true, message: "Invalid 'testnet'. It has to be true or false. Can not accept your request."};
                 else {
                     //try parsing the user agent when unknown to determine if web or app
                     
                     let escrowFinish:EscrowFinishDb = {
                         account: parsedBody.account,
                         sequence: parsedBody.sequence,
-                        finishafter: new Date(parsedBody.finishafter),
+                        finishafter: parseDate(parsedBody.finishafter),
                         testnet: parsedBody.testnet
                     };
                     
@@ -49,14 +55,16 @@ export async function registerRoutes(fastify, opts) {
             return { success : false, error: true, message: "Params incomplete. Please provide at least 'account', 'sequence' and 'testnet' properties"};
         } else if(!isValidXRPAddress(request.params.account)) {
             return { success : false, error: true, message: "Invalid XRP Ledger account address. Can not accept your request."};
+        } else if(parseSequenceParam(request.params.sequence) == null || parseTestnetParam(request.params.testnet) == null) {
+            return { success : false, error: true, message: "Invalid params. 'sequence' has to be a positive integer number and 'testnet' has to be true or false."};
         } else {
             //console.log("go on and delete");
             try {
                 let escrowToDelete:EscrowFinishDb = {
                     account: request.params.account,
-                    sequence: Number(request.params.sequence),
+                    sequence: parseSequenceParam(request.params.sequence),
                     finishafter: null,
-                    testnet: request.params.testnet == 'true'
+                    testnet: parseTestnetParam(request.params.testnet)
                 };
 
                 let success:boolean = await escrowExecutor.deleteEscrow(escrowToDelete);
@@ -74,14 +82,16 @@ export async function registerRoutes(fastify, opts) {
             return { success : false, error: true, message: "Params incomplete. Please provide at least 'account', 'sequence' and 'testnet' properties"};
         } else if(!isValidXRPAddress(request.params.account)) {
             return { success : false, error: true, message: "Invalid XRP Ledger account address. Can not accept your request."};
+        } else if(parseSequenceParam(request.params.sequence) == null || parseTestnetParam(request.params.testnet) == null) {
+            return { success : false, error: true, message: "Invalid params. 'sequence' has to be a positive integer number and 'testnet' has to be true or false."};
         } else {
             //console.log("go on and delete");
             try {
                 let escrowToFind:EscrowFinishDb = {
                     account: request.params.account,
-                    sequence: Number(request.params.sequence),
+                    sequence: parseSequenceParam(request.params.sequence),
                     finishafter: null,
-                    testnet: request.params.testnet == 'true'
+                    testnet: parseTestnetParam(request.params.testnet)
                 };
 
                 let exsists:boolean = await escrowExecutor.escrowExists(escrowToFind);
@@ -98,12 +108,22 @@ export async function registerRoutes(fastify, opts) {
         if(!request.body) {
             reply.code(500).send('Please provide a body. Calls without body are not allowed.');
         } else {
-            let parsedBody:any = parseBody(request.body);
-            if(!parsedBody.account) {
+            let parsedBody:any = parseJsonBody(request.body);
+            if(!parsedBody || !parsedBody.account) {
                 reply.code(500).send('Please provide a XRPL account. Calls without XRPL account are not allowed.');
             } else if(!isValidXRPAddress(parsedBody.account)) {
                 //console.log("invalid account");
                 reply.code(500).send('Invalid XRP Ledger account address. Can not accept your request.');
+            } else if(parsedBody.testnet != null && typeof parsedBody.testnet !== 'boolean') {
+                //only a boolean is used in the database query
+                reply.code(400).send("Invalid 'testnet'. It has to be true or false. Can not accept your request.");
+            } else if(parsedBody.testnet == null) {
+                //no network given: there are no escrows without network (same response as before)
+                return {
+                    success: true,
+                    escrows: [],
+                    error: false
+                };
             } else {
                 //console.log("get that data!");
                 try {
@@ -151,19 +171,3 @@ export async function registerRoutes(fastify, opts) {
         }
     });
 }
-
-//the backend sends the JSON as plain text. Accept this and also an already parsed JSON body
-function parseBody(body: any): any {
-    return typeof body === 'string' ? JSON.parse(body) : body;
-}
-
-function isValidXRPAddress(account: string): boolean {
-    try {
-      //classic address with a valid checksum
-      return typeof account === 'string' && isValidClassicAddress(account);
-    } catch(err) {
-      //no valid address
-      return false;
-    }
-  }
-

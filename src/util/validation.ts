@@ -1,0 +1,63 @@
+import { isValidClassicAddress } from 'xrpl';
+
+//checks for everything which comes in through the api (body and path parameters)
+
+const ACCOUNT_FORMAT:RegExp = /^r[1-9A-HJ-NP-Za-km-z]{24,34}$/;
+const MAX_SEQUENCE:number = 4294967295; //UInt32
+
+//classic account address: format and checksum. Nothing else is accepted, e.g. no 'address|memo' value
+export function isValidXRPAddress(account: any): boolean {
+    try {
+        return typeof account === 'string' && ACCOUNT_FORMAT.test(account) && isValidClassicAddress(account);
+    } catch(err) {
+        //no valid address
+        return false;
+    }
+}
+
+//sequence in a JSON body: has to be a number
+export function isValidSequence(sequence: any): boolean {
+    return typeof sequence === 'number' && Number.isInteger(sequence) && sequence > 0 && sequence <= MAX_SEQUENCE;
+}
+
+//sequence as path parameter: digits only. Returns null when it is not a valid sequence
+export function parseSequenceParam(sequence: any): number {
+    if(typeof sequence !== 'string' || !/^[0-9]{1,10}$/.test(sequence))
+        return null;
+
+    let parsed:number = Number(sequence);
+
+    return isValidSequence(parsed) ? parsed : null;
+}
+
+//testnet as path parameter: 'true' or 'false'. Returns null for everything else
+export function parseTestnetParam(testnet: any): boolean {
+    if(testnet === 'true')
+        return true;
+    else if(testnet === 'false')
+        return false;
+    else
+        return null;
+}
+
+//date as string or as number (milliseconds). Returns null when it is not a valid date
+export function parseDate(value: any): Date {
+    if(!(typeof value === 'string' && value.length > 0) && !(typeof value === 'number' && Number.isFinite(value)))
+        return null;
+
+    let date:Date = new Date(value);
+
+    return isNaN(date.getTime()) ? null : date;
+}
+
+//the backend sends the JSON as plain text. Accept this and also an already parsed JSON body.
+//returns the JSON object, or null when the body is not a JSON object
+export function parseJsonBody(body: any): any {
+    try {
+        let parsed:any = typeof body === 'string' ? JSON.parse(body) : body;
+
+        return parsed && typeof parsed === 'object' && !Array.isArray(parsed) && !Buffer.isBuffer(parsed) ? parsed : null;
+    } catch(err) {
+        return null;
+    }
+}
