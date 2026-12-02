@@ -12,6 +12,16 @@ export const EXECUTOR_API_KEY:string = process.env.EXECUTOR_API_KEY;
 export const XRPL_ADDRESS:string = process.env.XRPL_ADDRESS;
 export const XRPL_SECRET:string = process.env.XRPL_SECRET;
 
+//database. MONGO_URL (full connection string, can contain credentials and tls options) wins over DB_IP
+export const DB_IP:string = process.env.DB_IP || '127.0.0.1';
+export const MONGO_URL:string = process.env.MONGO_URL || ('mongodb://' + DB_IP + ':27017');
+
+export const FASTIFY_LOG_FILE:string = process.env.FASTIFY_LOG_FILE || '/home/ubuntu/fastify-logs/fastify.log';
+
+//a release job is parked (kept in the database, but not executed anymore) after this number of failed attempts.
+//only attempts which came back with a transaction result are counted, connection problems are not
+export const MAX_FAILED_ATTEMPTS:number = process.env.MAX_FAILED_ATTEMPTS ? Number(process.env.MAX_FAILED_ATTEMPTS) : 24;
+
 //returns a list of configuration errors. The server must not start when this list is not empty
 export function validateConfig(): string[] {
     let errors:string[] = [];
@@ -29,6 +39,12 @@ export function validateConfig(): string[] {
 
     if(!XRPL_SECRET)
         errors.push("XRPL_SECRET is not set");
+
+    if(!/^mongodb(\+srv)?:\/\//.test(MONGO_URL))
+        errors.push("MONGO_URL has to start with mongodb:// or mongodb+srv://");
+
+    if(!Number.isInteger(MAX_FAILED_ATTEMPTS) || MAX_FAILED_ATTEMPTS < 1)
+        errors.push("MAX_FAILED_ATTEMPTS is not a positive number");
 
     return errors;
 }
