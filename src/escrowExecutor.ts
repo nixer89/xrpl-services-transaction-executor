@@ -2,6 +2,7 @@ import * as scheduler from 'node-schedule';
 import { AccountObjectsRequest, Client, EscrowCreate, EscrowFinish, TransactionEntryRequest, TxRequest, Wallet, rippleTimeToISOTime } from 'xrpl';
 import { DB } from './db';
 import * as config from './util/config';
+import { alert, clean } from './util/alert';
 import { EscrowFinishDb } from './util/types';
 import { EscrowFinishOutcome, classifyEscrowFinishResult, getValidatedTransactionResult } from './util/transaction';
 import { isConnectionError } from './util/connection';
@@ -23,6 +24,15 @@ interface EscrowFinishExecution {
 interface EscrowFinishJob {
     client: Client,
     abandoned: boolean
+}
+
+//the release jobs of one network in one run
+interface RunStatistics {
+    //jobs which came back with a validated transaction result (successful or not)
+    validatedResults: number,
+    //jobs which were tried and stay in the database without any result (error, no validated transaction, no answer in time)
+    withoutResult: number,
+    firstWithoutResult: EscrowFinishDb
 }
 
 //no single release job is allowed to block the execution for longer than this
@@ -124,8 +134,13 @@ export class EscrowExecutor {
                 return;
             }
 
+            let mainnetStatistics:RunStatistics = { validatedResults: 0, withoutResult: 0, firstWithoutResult: null };
+            let testnetStatistics:RunStatistics = { validatedResults: 0, withoutResult: 0, firstWithoutResult: null };
+
             for(let i = 0; i < escrows.length; i++) {
                 try {
+                    let statistics:RunStatistics = !escrows[i].testnet ? mainnetStatistics : testnetStatistics;
+
                     //the job keeps the connection it started with until it ends
                     let job:EscrowFinishJob = { client: !escrows[i].testnet ? this.api : this.api_test, abandoned: false };
                     let execution:EscrowFinishExecution = await this.withTimeout(this.executeEscrowFinish(escrows[i], job), this.executionTimeoutMs);
@@ -134,9 +149,15 @@ export class EscrowExecutor {
                         //no result in time: the run goes on without this job. It stays in the database and is tried again with the next run
                         job.abandoned = true;
                         this.replaceClient(escrows[i], job.client);
-                        console.log("no result after " + (this.executionTimeoutMs/1000) + " seconds for escrow " + String(escrows[i].account).split("|")[0] + " with sequence " + escrows[i].sequence + ". Not waiting for it anymore, the next jobs get a new connection.");
+                        console.log("no result after " + (this.executionTimeoutMs/1000) + " seconds for escrow " + clean(String(escrows[i].account).split("|")[0], 60) + " with sequence " + clean(String(escrows[i].sequence), 20) + ". Not waiting for it anymore, the next jobs get a new connection.");
+                        this.countJobWithoutResult(statistics, escrows[i]);
                         continue;
                     }
+
+                    if(execution.transactionResult != null)
+                        statistics.validatedResults++;
+                    else if(EscrowFinishOutcome.UNKNOWN === execution.outcome)
+                        this.countJobWithoutResult(statistics, escrows[i]);
 
                     if(EscrowFinishOutcome.DONE === execution.outcome)
                         await this.db.deleteEscrowFinish(escrows[i].account, escrows[i].sequence, escrows[i].testnet);
@@ -144,14 +165,45 @@ export class EscrowExecutor {
                         await this.handleFailedAttempt(escrows[i], execution.transactionResult || execution.error);
                 } catch(err) {
                     //one escrow must not stop the others
-                    console.log("error executing escrow " + String(escrows[i].account).split("|")[0] + " with sequence " + escrows[i].sequence + ": " + (err && err.message ? err.message : JSON.stringify(err)));
+                    console.log("error executing escrow " + clean(String(escrows[i].account).split("|")[0], 60) + " with sequence " + clean(String(escrows[i].sequence), 20) + ": " + clean(err && err.message ? err.message : err));
                 }
             }
+
+            this.alertRunWithoutResult(mainnetStatistics, testnetStatistics);
         } catch(err) {
             console.log("error in escrow execution run: " + (err && err.message ? err.message : JSON.stringify(err)));
         } finally {
             this.executionRunning = false;
         }
+    }
+
+    private countJobWithoutResult(statistics: RunStatistics, escrow: EscrowFinishDb): void {
+        statistics.withoutResult++;
+
+        if(!statistics.firstWithoutResult)
+            statistics.firstWithoutResult = escrow;
+    }
+
+    //jobs were due and were tried, but not a single transaction came back with a validated result: nothing is released and nothing fails visibly.
+    //this happens e.g. with a wrong signing key, without XRP for the fees or without connection to the node.
+    //one line per run, as long as it stays like this
+    private alertRunWithoutResult(mainnetStatistics: RunStatistics, testnetStatistics: RunStatistics): void {
+        let networks:string[] = [];
+
+        if(mainnetStatistics.withoutResult > 0 && mainnetStatistics.validatedResults == 0)
+            networks.push(this.describeJobsWithoutResult("mainnet", this.server, mainnetStatistics));
+
+        if(testnetStatistics.withoutResult > 0 && testnetStatistics.validatedResults == 0)
+            networks.push(this.describeJobsWithoutResult("testnet", this.server_test, testnetStatistics));
+
+        if(networks.length > 0)
+            alert("escrow execution run without a single validated transaction result. " + networks.join(" ") + " The jobs stay in the database and are tried again. Check the signing key, the balance of XRPL_ADDRESS and the connection to the node.");
+    }
+
+    private describeJobsWithoutResult(network: string, server: string, statistics: RunStatistics): string {
+        let firstJob:EscrowFinishDb = statistics.firstWithoutResult;
+
+        return network + " (" + server + "): " + statistics.withoutResult + " due job(s) tried, none has a result. First one: account " + clean(String(firstJob.account).split("|")[0], 60) + " with sequence " + clean(String(firstJob.sequence), 20) + ".";
     }
 
     //only executions which came back with a failed transaction result are counted (no connection errors).
@@ -163,12 +215,12 @@ export class EscrowExecutor {
         let stored:boolean = await this.db.setFailedAttempts(escrow.account, escrow.sequence, escrow.testnet, failedAttempts, transactionResult, park);
 
         if(park) {
-            let escrowInfo:string = "account: " + escrow.account.split("|")[0] + " | sequence: " + escrow.sequence + " | testnet: " + escrow.testnet + " | finishafter: " + (escrow.finishafter instanceof Date ? escrow.finishafter.toISOString() : escrow.finishafter) + " | last result: " + transactionResult;
+            let escrowInfo:string = "account: " + clean(String(escrow.account).split("|")[0], 60) + " | sequence: " + clean(String(escrow.sequence), 20) + " | testnet: " + clean(String(escrow.testnet), 10) + " | finishafter: " + clean(escrow.finishafter instanceof Date ? escrow.finishafter.toISOString() : String(escrow.finishafter), 40) + " | last result: " + clean(String(transactionResult), 60);
 
             if(stored)
-                console.log("ALERT: escrow release PARKED after " + failedAttempts + " failed attempts. It will not be executed anymore. " + escrowInfo);
+                alert("escrow release PARKED after " + failedAttempts + " failed attempts. It is not executed anymore, until the same escrow is added again through the api. " + escrowInfo);
             else
-                console.log("ALERT: escrow release has " + failedAttempts + " failed attempts but could NOT be parked in the database. " + escrowInfo);
+                alert("escrow release has " + failedAttempts + " failed attempts but could NOT be parked in the database. " + escrowInfo);
         }
     }
 
