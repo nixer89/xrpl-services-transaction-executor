@@ -3,6 +3,7 @@ import { AccountObjectsRequest, Client, EscrowCreate, EscrowFinish, TransactionE
 import { DB } from './db';
 import * as config from './util/config';
 import { EscrowFinishDb } from './util/types';
+import { getValidatedTransactionResult } from './util/transaction';
 import { Escrow } from 'xrpl/dist/npm/models/ledger';
 
 require('log-timestamp');
@@ -127,18 +128,19 @@ export class EscrowExecutor {
             if(apiToUse.isConnected)
                 await apiToUse.disconnect();
                 
-            if(!result || typeof(result.result.meta) === 'object' && result.result.meta.TransactionResult != "tesSUCCESS") {
-                if(result && typeof(result.result.meta) === 'object' && ("tecNO_TARGET" === result.result.meta.TransactionResult || "tecNO_PERMISSION" === result.result.meta.TransactionResult)) {
-                    //escrow does not exist anymore or cannot be finished (has condition or can only be cancelled)
-                    return Promise.resolve(true);
-                }
-                else if(!retry)
-                    return this.executeEscrowFinish(escrow, true);
-                else
-                    return Promise.resolve(false);
-            } else {
+            //only a validated transaction with a readable result code counts. Everything else is handled as 'not successful'
+            let transactionResult:string = getValidatedTransactionResult(result);
+
+            if("tesSUCCESS" === transactionResult) {
+                return Promise.resolve(true);
+            } else if("tecNO_TARGET" === transactionResult || "tecNO_PERMISSION" === transactionResult) {
+                //escrow does not exist anymore or cannot be finished (has condition or can only be cancelled)
                 return Promise.resolve(true);
             }
+            else if(!retry)
+                return this.executeEscrowFinish(escrow, true);
+            else
+                return Promise.resolve(false);
         } catch(err) {
             console.log(err);
             if(escrow && escrow.testnet) {
@@ -189,11 +191,14 @@ export class EscrowExecutor {
 
                     let txResponse = await this.api.request(requestTransaction);
 
-                    if(txResponse && txResponse.result && txResponse.result.meta && typeof(txResponse.result.meta) == 'object' && txResponse.result.TransactionType === 'EscrowCreate') {
+                    //api version 2: the transaction fields are in 'tx_json'
+                    let transaction = txResponse && txResponse.result ? txResponse.result.tx_json : null;
+
+                    if(transaction && txResponse.result.meta && typeof(txResponse.result.meta) == 'object' && transaction.TransactionType === 'EscrowCreate') {
                         // Successfully retrieved transaction
-                        let transactionSequence = txResponse.result.Sequence;
-                        let transactionMemo = txResponse.result.Memos;
-                        let destTag = txResponse.result.DestinationTag;
+                        let transactionSequence = transaction.Sequence;
+                        let transactionMemo = transaction.Memos;
+                        let destTag = transaction.DestinationTag;
 
                         if(destTag && destTag > 1) {
                             console.log("Skipping escrow with destination tag: " + destTag + " | txHash: " + txResponse.result.hash);
