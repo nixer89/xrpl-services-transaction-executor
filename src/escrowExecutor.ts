@@ -1,6 +1,7 @@
 import * as scheduler from 'node-schedule';
 import { AccountObjectsRequest, Client, EscrowCreate, EscrowFinish, TransactionEntryRequest, TxRequest, Wallet, rippleTimeToISOTime } from 'xrpl';
 import { DB } from './db';
+import * as config from './util/config';
 import { EscrowFinishDb } from './util/types';
 import { Escrow } from 'xrpl/dist/npm/models/ledger';
 
@@ -10,15 +11,16 @@ export class EscrowExecutor {
 
     server:string = 'wss://s2.ripple.com';
     server_test:string ='wss://s.altnet.rippletest.net';
-    xrpl_address:string = process.env.XRPL_ADDRESS || 'rpzR63sAd7fc4tR9c8k6MR3xhcZSpTAYKm';
-    xrpl_secret:string = process.env.XRPL_SECRET || 'sskorjvv5bPtydsm5HtU1f2YxxA6D';
+    xrpl_address:string = config.XRPL_ADDRESS;
 
     api:Client;
     api_test:Client;
     db:DB = new DB();
-    wallet:Wallet = Wallet.fromSeed(this.xrpl_secret);
+    wallet:Wallet;
 
     public async init() {
+
+        this.wallet = this.createWallet();
     
         this.api = new Client(this.server);
         this.api_test = new Client(this.server_test);
@@ -42,6 +44,15 @@ export class EscrowExecutor {
         //setTimeout(() => {
         //    this.fetchEscrowsFromXrplAndInsertIntoDb();
         //});
+    }
+
+    private createWallet(): Wallet {
+        try {
+            return Wallet.fromSeed(config.XRPL_SECRET);
+        } catch(err) {
+            //neither the value nor the original error is logged
+            throw new Error("XRPL_SECRET is not a valid seed");
+        }
     }
 
     public async addNewEscrow(escrow: EscrowFinishDb): Promise<any> {
