@@ -31,6 +31,15 @@ export function parseSequenceParam(sequence: any): number {
     return isValidSequence(parsed) ? parsed : null;
 }
 
+//sequence of a stored release job. Old entries can have it as string: a string of digits is converted to the number.
+//returns null when it is not a valid sequence
+export function toSequenceNumber(sequence: any): number {
+    if(typeof sequence === 'string')
+        return parseSequenceParam(sequence);
+
+    return isValidSequence(sequence) ? sequence : null;
+}
+
 //testnet as path parameter: 'true' or 'false'. Returns null for everything else
 export function parseTestnetParam(testnet: any): boolean {
     if(testnet === 'true')
