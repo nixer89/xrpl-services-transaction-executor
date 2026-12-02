@@ -54,7 +54,10 @@ const start = async () => {
           if (err) throw err
       });
       } catch(err) {
-        console.log('Error starting server:', err)
+        //the scheduler is already running at this point. Without the api nobody can add or remove jobs and nobody would notice it -> stop the whole process
+        alertError("Server not started, could not listen on " + config.SERVER_HOST + ":" + config.SERVER_PORT + ": " + (err && err.message ? err.message : err));
+        fastify.log.error(err);
+        process.exit(1);
       }
 
     } catch (err) {
