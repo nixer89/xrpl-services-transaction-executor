@@ -1,6 +1,7 @@
 import { MongoClient, Collection, DeleteResult } from 'mongodb';
 import { EscrowFinishDb } from './util/types';
 import * as config from './util/config';
+import { isValidEscrowKey } from './util/validation';
 
 require('log-timestamp');
 
@@ -21,6 +22,12 @@ export class DB {
 
     async saveEscrow(escrow: EscrowFinishDb): Promise<any> {
         console.log("[DB]: saveEscrow:" + " escrow: " + JSON.stringify(escrow));
+
+        if(!escrow || !isValidEscrowKey(escrow.account, escrow.sequence, escrow.testnet)) {
+            refuseInvalidKey("saveEscrow");
+            return null;
+        }
+
         try {
             let existingEscrows:EscrowFinishDb[] = await this.escrowFinishCollection.find({account: escrow.account, sequence: escrow.sequence, testnet: escrow.testnet}).toArray();
 
@@ -49,6 +56,11 @@ export class DB {
     }
 
     async escrowExists(escrow: EscrowFinishDb): Promise<boolean> {
+        if(!escrow || !isValidEscrowKey(escrow.account, escrow.sequence, escrow.testnet)) {
+            refuseInvalidKey("escrowExists");
+            return false;
+        }
+
         try {
             //console.log("[DB]: getEscrow: " + JSON.stringify(escrow));
             let mongoResult:EscrowFinishDb = await this.escrowFinishCollection.findOne({account: escrow.account, sequence: escrow.sequence, testnet: escrow.testnet});
@@ -64,6 +76,11 @@ export class DB {
     }
 
     async getEscrowFinishByAccount(account: string, testnet: boolean, xahau?: boolean): Promise<EscrowFinishDb[]> {
+        if(typeof account !== 'string' || typeof testnet !== 'boolean') {
+            refuseInvalidKey("getEscrowFinishByAccount");
+            return null;
+        }
+
         try {
             //console.log("[DB]: getEscrowFinishByAccount: account: " + account);
             //the fields which are only used by the executor are not part of the api response
@@ -98,6 +115,11 @@ export class DB {
     }
 
     async deleteEscrowFinish(account: string, sequence: number, testnet: boolean): Promise<boolean> {
+        if(!isValidEscrowKey(account, sequence, testnet)) {
+            refuseInvalidKey("deleteEscrowFinish");
+            return false;
+        }
+
         console.log("[DB]: deleteEscrowFinish: account: " + account + " and sequence: " + sequence + " and testnet: " + testnet);
         try {
             let deleteResult:DeleteResult = await this.escrowFinishCollection.deleteMany({account: account, sequence: sequence, testnet: testnet});
@@ -112,6 +134,11 @@ export class DB {
 
     //stores the number of failed attempts and the last transaction result. 'park' takes the escrow out of the execution
     async setFailedAttempts(account: string, sequence: number, testnet: boolean, failedAttempts: number, lastResult: string, park: boolean): Promise<boolean> {
+        if(!isValidEscrowKey(account, sequence, testnet)) {
+            refuseInvalidKey("setFailedAttempts");
+            return false;
+        }
+
         try {
             let fieldsToSet:any = {failedAttempts: failedAttempts, lastResult: lastResult};
 
@@ -194,4 +221,9 @@ export class DB {
             console.log(JSON.stringify(err));
         }
     }
+}
+
+//the values of a database filter have to be plain values (see isValidEscrowKey). Anything else is refused and the database is not called
+function refuseInvalidKey(operation: string): void {
+    console.log("[DB]: " + operation + " refused: account, sequence or testnet is missing or has an invalid type");
 }

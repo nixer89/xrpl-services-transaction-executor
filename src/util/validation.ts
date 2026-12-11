@@ -68,6 +68,78 @@ export function parseFinishAfter(value: any): Date {
     return date && date.getTime() >= MIN_FINISH_AFTER ? date : null;
 }
 
+//checks for the records of the database. Every value of a release job is checked before it goes into a transaction or into a database filter
+
+const MAX_MEMOS:number = 3;
+const MEMO_FIELDS:string[] = ['MemoData', 'MemoType', 'MemoFormat'];
+const HEX_FORMAT:RegExp = /^([0-9A-Fa-f]{2})*$/;
+
+//the account field of a stored release job
+export interface EscrowAccount {
+    address: string,
+    //memos of the EscrowCreate, only in old entries. null when there are none
+    memos: any[]
+}
+
+//account of a stored release job: an address, or (old entries) '<address>|<memos as JSON>'.
+//the memos have to be an array of at most 3 entries {Memo: {MemoData?, MemoType?, MemoFormat?}} with hex values.
+//returns null when the value is anything else
+export function parseEscrowAccount(account: any): EscrowAccount {
+    if(typeof account !== 'string')
+        return null;
+
+    let separator:number = account.indexOf("|");
+
+    if(separator < 0)
+        return isValidXRPAddress(account) ? { address: account, memos: null } : null;
+
+    let address:string = account.substring(0, separator);
+    let memos:any[] = parseMemos(account.substring(separator + 1));
+
+    return isValidXRPAddress(address) && memos ? { address: address, memos: memos } : null;
+}
+
+function parseMemos(json: string): any[] {
+    let memos:any;
+
+    try {
+        memos = JSON.parse(json);
+    } catch(err) {
+        return null;
+    }
+
+    return Array.isArray(memos) && memos.length <= MAX_MEMOS && memos.every(isValidMemo) ? memos : null;
+}
+
+function isValidMemo(entry: any): boolean {
+    if(!isPlainObject(entry) || Object.keys(entry).length !== 1 || !isPlainObject(entry.Memo))
+        return false;
+
+    return Object.keys(entry.Memo).every(field => MEMO_FIELDS.includes(field) && typeof entry.Memo[field] === 'string' && HEX_FORMAT.test(entry.Memo[field]));
+}
+
+function isPlainObject(value: any): boolean {
+    return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+//a release job as it is loaded from the database: account (see parseEscrowAccount), sequence as number or (old entries) as string of digits,
+//testnet as boolean and finishafter as date
+export function isValidEscrowRecord(record: any): boolean {
+    return isPlainObject(record)
+        && parseEscrowAccount(record.account) != null
+        && toSequenceNumber(record.sequence) != null
+        && typeof record.testnet === 'boolean'
+        && record.finishafter instanceof Date && !isNaN(record.finishafter.getTime());
+}
+
+//the values which select one release job in a database filter: a string, a sequence (number, or a string of digits for old entries) and a boolean.
+//never an object, so the filter can not contain a query operator
+export function isValidEscrowKey(account: any, sequence: any, testnet: any): boolean {
+    return typeof account === 'string' && account.length > 0
+        && (typeof sequence === 'number' || typeof sequence === 'string') && toSequenceNumber(sequence) != null
+        && typeof testnet === 'boolean';
+}
+
 //the backend sends the JSON as plain text. Accept this and also an already parsed JSON body.
 //returns the JSON object, or null when the body is not a JSON object
 export function parseJsonBody(body: any): any {

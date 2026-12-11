@@ -1,5 +1,6 @@
 import * as scheduler from 'node-schedule';
 import { AccountObjectsRequest, Client, EscrowCreate, EscrowFinish, TransactionEntryRequest, TxRequest, Wallet, rippleTimeToISOTime } from 'xrpl';
+import { ObjectId } from 'mongodb';
 import { DB } from './db';
 import * as config from './util/config';
 import { alert, clean } from './util/alert';
@@ -7,7 +8,7 @@ import { EscrowFinishDb } from './util/types';
 import { EscrowFinishOutcome, classifyEscrowFinishResult, getValidatedTransactionResult } from './util/transaction';
 import { isConnectionError } from './util/connection';
 import { isFeeWithinLimit } from './util/fee';
-import { toSequenceNumber } from './util/validation';
+import { EscrowAccount, isValidEscrowRecord, parseEscrowAccount, toSequenceNumber } from './util/validation';
 import { walletFromSeed } from './util/wallet';
 import { Escrow } from 'xrpl/dist/npm/models/ledger';
 
@@ -132,13 +133,15 @@ export class EscrowExecutor {
             let endDate:Date = new Date();
             endDate.setMinutes(endDate.getMinutes()-5);
 
-            let escrows:EscrowFinishDb[] = await this.db.getEscrowFinishByDates(startDate, endDate);
+            let loadedEscrows:EscrowFinishDb[] = await this.db.getEscrowFinishByDates(startDate, endDate);
 
-            if(!escrows) {
+            if(!loadedEscrows) {
                 //database error. The next scheduled run tries again
                 console.log("could not load the escrows from the database. Trying again with the next run.");
                 return;
             }
+
+            let escrows:EscrowFinishDb[] = this.skipInvalidRecords(loadedEscrows);
 
             let mainnetStatistics:RunStatistics = { validatedResults: 0, withoutResult: 0, firstWithoutResult: null, refusedFees: 0, firstRefusedFee: null };
             let testnetStatistics:RunStatistics = { validatedResults: 0, withoutResult: 0, firstWithoutResult: null, refusedFees: 0, firstRefusedFee: null };
@@ -186,6 +189,34 @@ export class EscrowExecutor {
         } finally {
             this.executionRunning = false;
         }
+    }
+
+    //every loaded record is checked before its values go into a transaction or into a database filter.
+    //a record which fails is not touched at all: no transaction, no update, no delete. One line per run, as long as it stays in the database
+    private skipInvalidRecords(escrows: EscrowFinishDb[]): EscrowFinishDb[] {
+        let validEscrows:EscrowFinishDb[] = [];
+        let skipped:number = 0;
+        let firstSkippedId:any = null;
+
+        for(let i = 0; i < escrows.length; i++) {
+            if(isValidEscrowRecord(escrows[i])) {
+                validEscrows.push(escrows[i]);
+            } else {
+                if(skipped == 0)
+                    firstSkippedId = escrows[i] ? (escrows[i] as any)._id : null;
+
+                skipped++;
+            }
+        }
+
+        if(skipped > 0)
+            alert(skipped + " due release job(s) in the database have invalid values and are skipped: no transaction, no update, no delete. First one: _id " + this.describeId(firstSkippedId) + ". Check these records.");
+
+        return validEscrows;
+    }
+
+    private describeId(id: any): string {
+        return id instanceof ObjectId ? "ObjectId(" + id.toHexString() + ")" : clean(id, 100);
     }
 
     private countJobWithoutResult(statistics: RunStatistics, escrow: EscrowFinishDb): void {
@@ -302,6 +333,15 @@ export class EscrowExecutor {
                 return { outcome: EscrowFinishOutcome.FAILED, transactionResult: null, error: "invalid sequence" };
             }
 
+            //the address of the escrow owner. Old entries also have the memos of the EscrowCreate in this field: '<address>|<memos as JSON>'.
+            //the record was checked when it was loaded, so this is only a second safety net: nothing is submitted
+            let escrowAccount:EscrowAccount = parseEscrowAccount(escrow.account);
+
+            if(!escrowAccount) {
+                console.log("the account of this escrow is not valid. No transaction submitted.");
+                return { outcome: EscrowFinishOutcome.UNKNOWN, transactionResult: null, error: "invalid account" };
+            }
+
             let apiToUse:Client = job.client;
 
             if(!apiToUse.isConnected())
@@ -315,26 +355,15 @@ export class EscrowExecutor {
                 return { outcome: EscrowFinishOutcome.UNKNOWN, transactionResult: null };
             }
 
-            let escrowAccount = "";
-            let escrowMemo = null;
-
-            if(escrow.account.includes("|")) {
-                escrowAccount = escrow.account.split("|")[0];
-                escrowMemo = escrow.account.split("|")[1];
-                console.log(escrowMemo);
-            } else {
-                escrowAccount = escrow.account;
-            }
-
             let escrowFinish:EscrowFinish = {
                 Account: this.xrpl_address,
                 OfferSequence: offerSequence,
-                Owner: escrowAccount,
+                Owner: escrowAccount.address,
                 TransactionType: 'EscrowFinish'
             }
 
-            if(escrowMemo) {
-                escrowFinish.Memos = JSON.parse(escrowMemo);
+            if(escrowAccount.memos && escrowAccount.memos.length > 0) {
+                escrowFinish.Memos = escrowAccount.memos;
             }
 
             //the node fills in fee, account sequence and last ledger. The fee is checked before anything is signed
