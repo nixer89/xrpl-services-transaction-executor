@@ -23,6 +23,15 @@ export const FASTIFY_LOG_FILE:string = process.env.FASTIFY_LOG_FILE || '/home/ub
 //one attempt is counted per run and there is a run every 5 minutes: 288 = about 24 hours
 export const MAX_FAILED_ATTEMPTS:number = process.env.MAX_FAILED_ATTEMPTS ? Number(process.env.MAX_FAILED_ATTEMPTS) : 288;
 
+//highest transaction fee (in drops) a release transaction is signed with. The fee comes from the node: a transaction with a higher fee is not signed.
+//default 100000 drops = 0.1 XAH. Only digits are accepted, everything else makes validateConfig() fail
+export const MAX_FEE_DROPS:number = process.env.MAX_FEE_DROPS ? parseWholeNumber(process.env.MAX_FEE_DROPS) : 100000;
+
+//a string of digits as number, NaN for everything else
+function parseWholeNumber(value: string): number {
+    return /^[0-9]{1,15}$/.test(value.trim()) ? Number(value.trim()) : NaN;
+}
+
 //returns a list of configuration errors. The server must not start when this list is not empty
 export function validateConfig(): string[] {
     let errors:string[] = [];
@@ -49,6 +58,9 @@ export function validateConfig(): string[] {
 
     if(!Number.isInteger(MAX_FAILED_ATTEMPTS) || MAX_FAILED_ATTEMPTS < 1)
         errors.push("MAX_FAILED_ATTEMPTS is not a positive number");
+
+    if(!Number.isSafeInteger(MAX_FEE_DROPS) || MAX_FEE_DROPS < 1)
+        errors.push("MAX_FEE_DROPS is not a positive whole number");
 
     return errors;
 }

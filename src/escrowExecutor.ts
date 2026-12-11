@@ -5,6 +5,7 @@ import * as config from './util/config';
 import { alert, clean } from './util/alert';
 import { EscrowFinishDb } from './util/types';
 import { EscrowFinishOutcome, classifyEscrowFinishResult, getValidatedTransactionResult } from './util/transaction';
+import { isFeeWithinLimit } from './util/fee';
 import { toSequenceNumber } from './util/validation';
 import { walletFromSeed } from './util/wallet';
 
@@ -15,7 +16,9 @@ interface EscrowFinishExecution {
     outcome: EscrowFinishOutcome,
     transactionResult: string,
     //set when the job failed before a transaction was submitted
-    error?: string
+    error?: string,
+    //set when the node asked for a fee above MAX_FEE_DROPS: the fee it asked for. Nothing was signed
+    refusedFee?: string
 }
 
 //one release job while it is executed: the connection it works with, and if the run has stopped waiting for it
@@ -30,7 +33,10 @@ interface RunStatistics {
     validatedResults: number,
     //jobs which were tried and stay in the database without any result (error, no validated transaction, no answer in time)
     withoutResult: number,
-    firstWithoutResult: EscrowFinishDb
+    firstWithoutResult: EscrowFinishDb,
+    //jobs which were not signed because the node asked for a fee above MAX_FEE_DROPS
+    refusedFees: number,
+    firstRefusedFee: string
 }
 
 //no single release job is allowed to block the execution for longer than this
@@ -128,8 +134,8 @@ export class EscrowExecutor {
                 return;
             }
 
-            let mainnetStatistics:RunStatistics = { validatedResults: 0, withoutResult: 0, firstWithoutResult: null };
-            let testnetStatistics:RunStatistics = { validatedResults: 0, withoutResult: 0, firstWithoutResult: null };
+            let mainnetStatistics:RunStatistics = { validatedResults: 0, withoutResult: 0, firstWithoutResult: null, refusedFees: 0, firstRefusedFee: null };
+            let testnetStatistics:RunStatistics = { validatedResults: 0, withoutResult: 0, firstWithoutResult: null, refusedFees: 0, firstRefusedFee: null };
 
             for(let i = 0; i < escrows.length; i++) {
                 try {
@@ -148,9 +154,13 @@ export class EscrowExecutor {
                         continue;
                     }
 
+                    //a refused fee has its own alert. Such a job is not counted as job without result
+                    if(execution.refusedFee != null)
+                        this.countRefusedFee(statistics, execution.refusedFee);
+
                     if(execution.transactionResult != null)
                         statistics.validatedResults++;
-                    else if(EscrowFinishOutcome.UNKNOWN === execution.outcome)
+                    else if(EscrowFinishOutcome.UNKNOWN === execution.outcome && execution.refusedFee == null)
                         this.countJobWithoutResult(statistics, escrows[i]);
 
                     if(EscrowFinishOutcome.DONE === execution.outcome)
@@ -164,6 +174,7 @@ export class EscrowExecutor {
             }
 
             this.alertRunWithoutResult(mainnetStatistics, testnetStatistics);
+            this.alertRefusedFees(mainnetStatistics, testnetStatistics);
         } catch(err) {
             console.log("error in escrow execution run: " + (err && err.message ? err.message : JSON.stringify(err)));
         } finally {
@@ -198,6 +209,31 @@ export class EscrowExecutor {
         let firstJob:EscrowFinishDb = statistics.firstWithoutResult;
 
         return network + " (" + server + "): " + statistics.withoutResult + " due job(s) tried, none has a result. First one: account " + clean(String(firstJob.account).split("|")[0], 60) + " with sequence " + clean(String(firstJob.sequence), 20) + ".";
+    }
+
+    private countRefusedFee(statistics: RunStatistics, fee: string): void {
+        statistics.refusedFees++;
+
+        if(statistics.firstRefusedFee == null)
+            statistics.firstRefusedFee = fee;
+    }
+
+    //the node asked for a fee above MAX_FEE_DROPS: nothing was signed. One line per run, as long as it stays like this
+    private alertRefusedFees(mainnetStatistics: RunStatistics, testnetStatistics: RunStatistics): void {
+        let networks:string[] = [];
+
+        if(mainnetStatistics.refusedFees > 0)
+            networks.push(this.describeRefusedFees("mainnet", this.server, mainnetStatistics));
+
+        if(testnetStatistics.refusedFees > 0)
+            networks.push(this.describeRefusedFees("testnet", this.server_test, testnetStatistics));
+
+        if(networks.length > 0)
+            alert("transaction fee asked by the node is above MAX_FEE_DROPS (" + config.MAX_FEE_DROPS + " drops). Nothing was signed. " + networks.join(" ") + " The jobs stay in the database, the attempts are not counted as failed. Check the node.");
+    }
+
+    private describeRefusedFees(network: string, server: string, statistics: RunStatistics): string {
+        return network + " (" + server + "): " + statistics.refusedFees + " job(s) not signed, the node asked for a fee of " + clean(statistics.firstRefusedFee, 40) + " drops.";
     }
 
     //only executions which came back with a failed transaction result are counted (no connection errors).
@@ -281,8 +317,22 @@ export class EscrowExecutor {
                 NetworkID: escrow.testnet ? 21338 : 21337
             }
 
+            //the node fills in fee, account sequence and last ledger. The fee is checked before anything is signed
+            let preparedEscrowFinish:EscrowFinish = await apiToUse.autofill(escrowFinish);
+
+            if(!isFeeWithinLimit(preparedEscrowFinish.Fee, config.MAX_FEE_DROPS)) {
+                console.log("the node asked for a fee of " + clean(preparedEscrowFinish.Fee, 40) + " drops, the limit is MAX_FEE_DROPS (" + config.MAX_FEE_DROPS + "). Nothing signed, the job stays in the database.");
+
+                if(apiToUse.isConnected())
+                    await apiToUse.disconnect();
+
+                return { outcome: EscrowFinishOutcome.UNKNOWN, transactionResult: null, refusedFee: String(preparedEscrowFinish.Fee) };
+            }
+
+            let signedEscrowFinish = this.wallet.sign(preparedEscrowFinish);
+
             console.log("submitting escrowFinish transaction")
-            let result = await apiToUse.submitAndWait(escrowFinish, {autofill: true, wallet: this.wallet});
+            let result = await apiToUse.submitAndWait(signedEscrowFinish.tx_blob);
             console.log("submitting result: " + JSON.stringify(result));
 
             if(apiToUse.isConnected())
@@ -298,9 +348,10 @@ export class EscrowExecutor {
             //not successful: try it a second time right away
             let secondExecution:EscrowFinishExecution = await this.executeEscrowFinish(escrow, job, true);
 
-            //the run counts as failed attempt when at least one of the two transactions came back with a failure code
+            //the run counts as failed attempt when at least one of the two transactions came back with a failure code.
+            //a fee refused in the second try is still reported
             if(EscrowFinishOutcome.UNKNOWN === secondExecution.outcome && EscrowFinishOutcome.FAILED === execution.outcome)
-                return execution;
+                return secondExecution.refusedFee != null ? { outcome: execution.outcome, transactionResult: execution.transactionResult, refusedFee: secondExecution.refusedFee } : execution;
             else
                 return secondExecution;
         } catch(err) {
