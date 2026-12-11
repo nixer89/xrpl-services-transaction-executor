@@ -68,6 +68,26 @@ export function parseFinishAfter(value: any): Date {
     return date && date.getTime() >= MIN_FINISH_AFTER ? date : null;
 }
 
+//checks for the records of the database. Every value of a release job is checked before it goes into a transaction or into a database filter
+
+//a release job as it is loaded from the database: account as address, sequence as number or (old entries) as string of digits,
+//testnet as boolean and finishafter as date
+export function isValidEscrowRecord(record: any): boolean {
+    return record !== null && typeof record === 'object' && !Array.isArray(record)
+        && isValidXRPAddress(record.account)
+        && toSequenceNumber(record.sequence) != null
+        && typeof record.testnet === 'boolean'
+        && record.finishafter instanceof Date && !isNaN(record.finishafter.getTime());
+}
+
+//the values which select one release job in a database filter: a string, a sequence (number, or a string of digits for old entries) and a boolean.
+//never an object, so the filter can not contain a query operator
+export function isValidEscrowKey(account: any, sequence: any, testnet: any): boolean {
+    return typeof account === 'string' && account.length > 0
+        && (typeof sequence === 'number' || typeof sequence === 'string') && toSequenceNumber(sequence) != null
+        && typeof testnet === 'boolean';
+}
+
 //the backend sends the JSON as plain text. Accept this and also an already parsed JSON body.
 //returns the JSON object, or null when the body is not a JSON object
 export function parseJsonBody(body: any): any {

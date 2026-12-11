@@ -1,12 +1,13 @@
 import * as scheduler from 'node-schedule';
 import { Client, EscrowFinish, Wallet } from 'xahau';
+import { ObjectId } from 'mongodb';
 import { DB } from './db';
 import * as config from './util/config';
 import { alert, clean } from './util/alert';
 import { EscrowFinishDb } from './util/types';
 import { EscrowFinishOutcome, classifyEscrowFinishResult, getValidatedTransactionResult } from './util/transaction';
 import { isFeeWithinLimit } from './util/fee';
-import { toSequenceNumber } from './util/validation';
+import { isValidEscrowRecord, toSequenceNumber } from './util/validation';
 import { walletFromSeed } from './util/wallet';
 
 require('log-timestamp');
@@ -126,13 +127,15 @@ export class EscrowExecutor {
             let endDate:Date = new Date();
             endDate.setMinutes(endDate.getMinutes()-5);
 
-            let escrows:EscrowFinishDb[] = await this.db.getEscrowFinishByDates(startDate, endDate);
+            let loadedEscrows:EscrowFinishDb[] = await this.db.getEscrowFinishByDates(startDate, endDate);
 
-            if(!escrows) {
+            if(!loadedEscrows) {
                 //database error. The next scheduled run tries again
                 console.log("could not load the escrows from the database. Trying again with the next run.");
                 return;
             }
+
+            let escrows:EscrowFinishDb[] = this.skipInvalidRecords(loadedEscrows);
 
             let mainnetStatistics:RunStatistics = { validatedResults: 0, withoutResult: 0, firstWithoutResult: null, refusedFees: 0, firstRefusedFee: null };
             let testnetStatistics:RunStatistics = { validatedResults: 0, withoutResult: 0, firstWithoutResult: null, refusedFees: 0, firstRefusedFee: null };
@@ -180,6 +183,34 @@ export class EscrowExecutor {
         } finally {
             this.executionRunning = false;
         }
+    }
+
+    //every loaded record is checked before its values go into a transaction or into a database filter.
+    //a record which fails is not touched at all: no transaction, no update, no delete. One line per run, as long as it stays in the database
+    private skipInvalidRecords(escrows: EscrowFinishDb[]): EscrowFinishDb[] {
+        let validEscrows:EscrowFinishDb[] = [];
+        let skipped:number = 0;
+        let firstSkippedId:any = null;
+
+        for(let i = 0; i < escrows.length; i++) {
+            if(isValidEscrowRecord(escrows[i])) {
+                validEscrows.push(escrows[i]);
+            } else {
+                if(skipped == 0)
+                    firstSkippedId = escrows[i] ? (escrows[i] as any)._id : null;
+
+                skipped++;
+            }
+        }
+
+        if(skipped > 0)
+            alert(skipped + " due release job(s) in the database have invalid values and are skipped: no transaction, no update, no delete. First one: _id " + this.describeId(firstSkippedId) + ". Check these records.");
+
+        return validEscrows;
+    }
+
+    private describeId(id: any): string {
+        return id instanceof ObjectId ? "ObjectId(" + id.toHexString() + ")" : clean(id, 100);
     }
 
     private countJobWithoutResult(statistics: RunStatistics, escrow: EscrowFinishDb): void {
