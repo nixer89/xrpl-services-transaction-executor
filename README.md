@@ -15,6 +15,8 @@ Executes the `EscrowFinish` transactions of time-locked escrows on Xahau which a
 | `MONGO_URL` | no | `mongodb://<DB_IP>:27017` | Database connection string |
 | `DB_IP` | no | `127.0.0.1` | Database host, used when `MONGO_URL` is not set |
 | `FASTIFY_LOG_FILE` | no | `/home/ubuntu/fastify-logs/fastify.log` | Log file of the api |
+| `XRPL_NODES_MAINNET` | no | `wss://xahau.network,wss://xahau.org` | Mainnet nodes, comma separated, `wss://` only. The first one is used; when a node fails, the next jobs use the next one |
+| `XRPL_NODES_TESTNET` | no | `wss://xahau-test.net` | Testnet nodes, same format |
 | `MAX_FAILED_ATTEMPTS` | no | `24` | A job is parked after this number of failed attempts. The first 3 attempts are made at every run (every 5 minutes), after that one per hour |
 | `MAX_ERROR_ATTEMPTS` | no | `288` | A job is parked after this number of attempts which ended with an error from the node and without a validated result (connection problems and timeouts are not counted) |
 | `MAX_FEE_DROPS` | no | `100000` | Highest fee in drops a transaction is signed with (100000 = 0.1 XAH). A transaction for which the node asks a higher fee is not signed |
