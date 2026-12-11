@@ -85,3 +85,24 @@ test('valid values reach the database as plain filter', async () => {
     assert.deepStrictEqual(calls[0], { name: "deleteMany", args: [{ account: ADDRESS, sequence: 5, testnet: true }] });
     assert.deepStrictEqual(calls[1].args[0], { account: ADDRESS + "|[]", sequence: "5", testnet: false });
 });
+
+test('saveEscrow: one upsert, a parked job is put back, an existing job is left as it is', async () => {
+    let finishafter:Date = new Date("2026-01-01T00:00:00Z");
+
+    //new job: the upsert inserts it
+    let created = dbWithFakeCollection();
+    assert.deepStrictEqual(await created.db.saveEscrow({ account: ADDRESS, sequence: 5, testnet: false, finishafter: finishafter }), { success: true });
+    assert.deepStrictEqual(created.calls, [{ name: "findOneAndUpdate", args: [{ account: ADDRESS, sequence: 5, testnet: false }, { $setOnInsert: { finishafter: finishafter } }, { upsert: true, returnDocument: 'before' }] }]);
+
+    //parked job: put back into the execution
+    let parked = dbWithFakeCollection();
+    (parked.db.escrowFinishCollection as any).findOneAndUpdate = async () => ({ account: ADDRESS, sequence: 5, testnet: false, parked: true });
+    assert.deepStrictEqual(await parked.db.saveEscrow({ account: ADDRESS, sequence: 5, testnet: false, finishafter: finishafter }), { success: true });
+    assert.deepStrictEqual(parked.calls, [{ name: "updateMany", args: [{ account: ADDRESS, sequence: 5, testnet: false }, { $unset: { parked: "", parkedAt: "", failedAttempts: "", lastResult: "" } }] }]);
+
+    //existing job: nothing else happens
+    let existing = dbWithFakeCollection();
+    (existing.db.escrowFinishCollection as any).findOneAndUpdate = async () => ({ account: ADDRESS, sequence: 5, testnet: false, failedAttempts: 3 });
+    assert.deepStrictEqual(await existing.db.saveEscrow({ account: ADDRESS, sequence: 5, testnet: false, finishafter: finishafter }), { success: true });
+    assert.deepStrictEqual(existing.calls, []);
+});

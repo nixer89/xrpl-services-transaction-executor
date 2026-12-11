@@ -24,3 +24,14 @@ Executes the `EscrowFinish` transactions of time-locked escrows which are regist
 npm run build
 npm test
 ```
+
+## Duplicated jobs
+
+The service keeps one record per job (account, sequence, testnet) with a unique index. The index can not be created while the database has duplicated jobs: the service then writes an `ALERT` line at start and keeps running without it. To remove the duplicates, make a database dump first, then:
+
+```
+node dist/scripts/removeDuplicateEscrows.js           # lists the duplicated jobs, changes nothing
+node dist/scripts/removeDuplicateEscrows.js --apply   # keeps the oldest record of each job, deletes the others
+```
+
+The script uses the same database settings as the service. The index is created with the next start of the service.
