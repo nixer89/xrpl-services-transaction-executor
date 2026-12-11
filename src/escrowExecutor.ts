@@ -22,7 +22,9 @@ interface EscrowFinishExecution {
     //set when the job failed before a transaction was submitted
     error?: string,
     //set when the node asked for a fee above MAX_FEE_DROPS: the fee it asked for. Nothing was signed
-    refusedFee?: string
+    refusedFee?: string,
+    //set when the attempt ended with an error from the node and without a validated transaction result (not a connection problem)
+    nodeError?: string
 }
 
 //one release job while it is executed: the connection it works with, and if the run has stopped waiting for it
@@ -190,6 +192,8 @@ export class EscrowExecutor {
                         await this.db.deleteEscrowFinish(escrows[i].account, escrows[i].sequence, escrows[i].testnet);
                     else if(EscrowFinishOutcome.FAILED === execution.outcome)
                         await this.handleFailedAttempt(escrows[i], execution.transactionResult || execution.error, runStart);
+                    else if(execution.nodeError != null)
+                        await this.handleErrorAttempt(escrows[i], execution.nodeError, runStart);
                 } catch(err) {
                     //one escrow must not stop the others
                     console.log("error executing escrow " + clean(String(escrows[i].account).split("|")[0], 60) + " with sequence " + clean(String(escrows[i].sequence), 20) + ": " + clean(err && err.message ? err.message : err));
@@ -295,14 +299,29 @@ export class EscrowExecutor {
 
         let stored:boolean = await this.db.setFailedAttempts(escrow.account, escrow.sequence, escrow.testnet, failedAttempts, transactionResult, park, attemptAt);
 
-        if(park) {
-            let escrowInfo:string = "account: " + clean(String(escrow.account).split("|")[0], 60) + " | sequence: " + clean(String(escrow.sequence), 20) + " | testnet: " + clean(String(escrow.testnet), 10) + " | finishafter: " + clean(escrow.finishafter instanceof Date ? escrow.finishafter.toISOString() : String(escrow.finishafter), 40) + " | last result: " + clean(String(transactionResult), 60);
+        if(park)
+            this.alertParked(escrow, failedAttempts + " failed attempts", transactionResult, stored);
+    }
 
-            if(stored)
-                alert("escrow release PARKED after " + failedAttempts + " failed attempts. It is not executed anymore, until the same escrow is added again through the api. " + escrowInfo);
-            else
-                alert("escrow release has " + failedAttempts + " failed attempts but could NOT be parked in the database. " + escrowInfo);
-        }
+    //attempts which ended with an error from the node and without a validated transaction result (connection problems and timeouts are not counted).
+    //they have their own counter: after MAX_ERROR_ATTEMPTS the escrow is parked
+    private async handleErrorAttempt(escrow: EscrowFinishDb, nodeError: string, attemptAt: Date): Promise<void> {
+        let errorAttempts:number = (Number.isInteger(escrow.errorAttempts) && escrow.errorAttempts > 0 ? escrow.errorAttempts : 0) + 1;
+        let park:boolean = errorAttempts >= config.MAX_ERROR_ATTEMPTS;
+
+        let stored:boolean = await this.db.setErrorAttempts(escrow.account, escrow.sequence, escrow.testnet, errorAttempts, nodeError, park, attemptAt);
+
+        if(park)
+            this.alertParked(escrow, errorAttempts + " attempts with an error from the node", nodeError, stored);
+    }
+
+    private alertParked(escrow: EscrowFinishDb, attempts: string, lastResult: string, stored: boolean): void {
+        let escrowInfo:string = "account: " + clean(String(escrow.account).split("|")[0], 60) + " | sequence: " + clean(String(escrow.sequence), 20) + " | testnet: " + clean(String(escrow.testnet), 10) + " | finishafter: " + clean(escrow.finishafter instanceof Date ? escrow.finishafter.toISOString() : String(escrow.finishafter), 40) + " | last result: " + clean(String(lastResult), 60);
+
+        if(stored)
+            alert("escrow release PARKED after " + attempts + ". It is not executed anymore, until the same escrow is added again through the api. " + escrowInfo);
+        else
+            alert("escrow release has " + attempts + " but could NOT be parked in the database. " + escrowInfo);
     }
 
     //resolves with null when the promise has no result after the given time
@@ -408,15 +427,12 @@ export class EscrowExecutor {
             return { outcome: classifyEscrowFinishResult(transactionResult), transactionResult: transactionResult };
         } catch(err) {
             console.log(err);
-            //a connection problem says nothing about the escrow: keep the job and try again with the next run, also on testnet
-            if(escrow && escrow.testnet && !isConnectionError(err)) {
-                console.log("Error executing escrow on testnet: " + JSON.stringify(err));
-                console.log("Skipping escrow on testnet!");
+            //a connection problem says nothing about the escrow: keep the job and try again with the next run, it is not counted
+            if(isConnectionError(err))
+                return { outcome: EscrowFinishOutcome.UNKNOWN, transactionResult: null };
 
-                //handle it as done to not retry on testnet
-                return { outcome: EscrowFinishOutcome.DONE, transactionResult: null };
-            }
-            return { outcome: EscrowFinishOutcome.UNKNOWN, transactionResult: null };
+            //an error from the node without a validated result (mainnet and testnet): counted, the job is parked after MAX_ERROR_ATTEMPTS
+            return { outcome: EscrowFinishOutcome.UNKNOWN, transactionResult: null, nodeError: clean(err && err.message ? err.message : err, 200) };
         }
     }
 

@@ -44,7 +44,7 @@ export class DB {
                 return {success: true};
             } else if(existingEscrow.parked === true) {
                 //the escrow was parked after too many failed attempts. Adding it again puts it back into the execution, with a new counter
-                let updateResult = await this.escrowFinishCollection.updateMany(filter, {$unset: {parked: "", parkedAt: "", failedAttempts: "", lastResult: "", lastAttemptAt: ""}});
+                let updateResult = await this.escrowFinishCollection.updateMany(filter, {$unset: {parked: "", parkedAt: "", failedAttempts: "", lastResult: "", errorAttempts: "", lastError: "", lastAttemptAt: ""}});
                 let rearmed:boolean = updateResult && updateResult.matchedCount >= 1;
 
                 console.log("escrow already in the system and parked. " + (rearmed ? "It is executed again with the next run." : "It could NOT be put back into the execution."));
@@ -89,7 +89,7 @@ export class DB {
         try {
             //console.log("[DB]: getEscrowFinishByAccount: account: " + account);
             //the fields which are only used by the executor are not part of the api response
-            let mongoResult:EscrowFinishDb[] = await this.escrowFinishCollection.find({account: account, testnet: testnet}, {projection: {failedAttempts: 0, lastResult: 0, lastAttemptAt: 0, parked: 0, parkedAt: 0}}).sort({finishafter: -1}).toArray();
+            let mongoResult:EscrowFinishDb[] = await this.escrowFinishCollection.find({account: account, testnet: testnet}, {projection: {failedAttempts: 0, lastResult: 0, errorAttempts: 0, lastError: 0, lastAttemptAt: 0, parked: 0, parkedAt: 0}}).sort({finishafter: -1}).toArray();
 
             if(mongoResult)
                 return mongoResult;
@@ -156,6 +156,30 @@ export class DB {
             return updateResult && updateResult.matchedCount >= 1;
         } catch(err) {
             console.log("[DB]: error setFailedAttempts");
+            console.log(JSON.stringify(err));
+            return false;
+        }
+    }
+
+    //stores the number of attempts which ended with an error from the node, the last error and the time of the attempt. 'park' takes the escrow out of the execution
+    async setErrorAttempts(account: string, sequence: number, testnet: boolean, errorAttempts: number, lastError: string, park: boolean, attemptAt: Date): Promise<boolean> {
+        if(!isValidEscrowKey(account, sequence, testnet)) {
+            refuseInvalidKey("setErrorAttempts");
+            return false;
+        }
+
+        try {
+            let fieldsToSet:any = {errorAttempts: errorAttempts, lastError: lastError, lastAttemptAt: attemptAt};
+
+            if(park) {
+                fieldsToSet.parked = true;
+                fieldsToSet.parkedAt = new Date();
+            }
+
+            let updateResult = await this.escrowFinishCollection.updateMany({account: account, sequence: sequence, testnet: testnet}, {$set: fieldsToSet});
+            return updateResult && updateResult.matchedCount >= 1;
+        } catch(err) {
+            console.log("[DB]: error setErrorAttempts");
             console.log(JSON.stringify(err));
             return false;
         }

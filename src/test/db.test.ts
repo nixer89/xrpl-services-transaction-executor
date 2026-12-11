@@ -53,6 +53,14 @@ test('setFailedAttempts refuses an object as filter value', async () => {
     }
 });
 
+test('setErrorAttempts refuses an object as filter value', async () => {
+    for(let key of INVALID_KEYS) {
+        let { db, calls } = dbWithFakeCollection();
+        assert.strictEqual(await db.setErrorAttempts(key[0], key[1], key[2], 1, "tooBusy", true, new Date()), false);
+        assert.deepStrictEqual(calls, []);
+    }
+});
+
 test('saveEscrow refuses an object as filter value', async () => {
     for(let key of INVALID_KEYS) {
         let { db, calls } = dbWithFakeCollection();
@@ -98,7 +106,7 @@ test('saveEscrow: one upsert, a parked job is put back, an existing job is left 
     let parked = dbWithFakeCollection();
     (parked.db.escrowFinishCollection as any).findOneAndUpdate = async () => ({ account: ADDRESS, sequence: 5, testnet: false, parked: true });
     assert.deepStrictEqual(await parked.db.saveEscrow({ account: ADDRESS, sequence: 5, testnet: false, finishafter: finishafter }), { success: true });
-    assert.deepStrictEqual(parked.calls, [{ name: "updateMany", args: [{ account: ADDRESS, sequence: 5, testnet: false }, { $unset: { parked: "", parkedAt: "", failedAttempts: "", lastResult: "", lastAttemptAt: "" } }] }]);
+    assert.deepStrictEqual(parked.calls, [{ name: "updateMany", args: [{ account: ADDRESS, sequence: 5, testnet: false }, { $unset: { parked: "", parkedAt: "", failedAttempts: "", lastResult: "", errorAttempts: "", lastError: "", lastAttemptAt: "" } }] }]);
 
     //existing job: nothing else happens
     let existing = dbWithFakeCollection();
