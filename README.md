@@ -27,6 +27,8 @@ A run starts every 5 minutes and executes the jobs whose release time has passed
 
 - All due mainnet jobs first, then at most 10 testnet jobs (those not tried for the longest time first).
 - One transaction per job and run. A job with a failed attempt is tried at every run for its first 3 failed attempts, after that once per hour.
+- Before a transaction, the node is asked whether the escrow still exists. An escrow which is already released (or cancelled) gets no transaction.
+- A job is removed only when a second node (the next one of the list) confirms that the escrow is gone. Without this confirmation the job stays, and no transaction is sent for it as long as the node reports the escrow as gone.
 - A job is parked after `MAX_FAILED_ATTEMPTS` failed attempts, or after `MAX_ERROR_ATTEMPTS` attempts with an error from the node. A parked job stays in the database and is executed again when it is added again through the api.
 
 ## Build and test

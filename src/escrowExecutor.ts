@@ -12,6 +12,7 @@ import { walletFromSeed } from './util/wallet';
 import { isConnectionError } from './util/connection';
 import { selectJobsForRun } from './util/schedule';
 import { NodePool } from './util/nodes';
+import { EscrowState, getEscrowState } from './util/escrowState';
 
 require('log-timestamp');
 
@@ -26,15 +27,25 @@ interface EscrowFinishExecution {
     //set when the attempt ended with an error from the node and without a validated transaction result (not a connection problem)
     nodeError?: string,
     //set when the attempt ended with a connection problem: the next jobs use the next node
-    connectionProblem?: boolean
+    connectionProblem?: boolean,
+    //set when the escrow was already gone before a transaction (confirmed by the second node): the job is removed without a transaction
+    alreadyReleased?: boolean,
+    //set when the second node did not confirm that the escrow is gone: EXISTS (it still has the escrow) or UNKNOWN (no answer).
+    //the job stays. As long as the first node reports the escrow as gone, no transaction is sent for it
+    notConfirmed?: EscrowState
 }
 
-//one release job while it is executed: the connection it works with, its node, and if the run has stopped waiting for it
+//one release job while it is executed: the connection it works with, its node, the node which confirms a release, and if the run has stopped waiting for it
 interface EscrowFinishJob {
     client: Client,
     node: string,
+    confirmationNode: string,
     abandoned: boolean
 }
+
+//a second node has to confirm that the escrow is gone before a job is deleted. Its ledger can be a few seconds behind: some tries with a pause
+const CONFIRMATION_TRIES:number = 4;
+const CONFIRMATION_PAUSE_MS:number = 3000;
 
 //the release jobs of one network in one run
 interface RunStatistics {
@@ -47,8 +58,13 @@ interface RunStatistics {
     refusedFees: number,
     firstRefusedFee: string,
     firstRefusedFeeNode: string,
-    //the nodes the jobs of this run worked with
-    nodes: string[]
+    //jobs whose release the second node did not confirm: it still has the escrow / it gave no answer
+    secondNodeHasEscrow: number,
+    secondNodeWithoutAnswer: number,
+    firstNotConfirmed: EscrowFinishDb,
+    //the nodes the jobs of this run worked with, and the nodes which confirmed
+    nodes: string[],
+    confirmationNodes: string[]
 }
 
 //no single release job is allowed to block the execution for longer than this
@@ -79,6 +95,10 @@ export class EscrowExecutor {
         this.testnetNodes = new NodePool<Client>("testnet", config.XRPL_NODES_TESTNET, url => new Client(url));
 
         console.log("mainnet nodes: " + this.mainnetNodes.urls.join(", ") + " | testnet nodes: " + this.testnetNodes.urls.join(", "));
+
+        [this.mainnetNodes, this.testnetNodes].filter(nodes => nodes.urls.length < 2).forEach(nodes => {
+            console.log("INFO: only one " + nodes.network + " node. A release on " + nodes.network + " is confirmed on the same node, over a second connection.");
+        });
         
         await this.db.initDb("escrowExecutor");
         await this.db.ensureIndexes();
@@ -161,8 +181,8 @@ export class EscrowExecutor {
             if(validEscrows.length > 0)
                 console.log(validEscrows.length + " due release job(s), " + escrows.length + " executed in this run (" + escrows.filter(escrow => !escrow.testnet).length + " mainnet, " + escrows.filter(escrow => escrow.testnet).length + " testnet). The others wait for their next attempt or for a later run.");
 
-            let mainnetStatistics:RunStatistics = { validatedResults: 0, withoutResult: 0, firstWithoutResult: null, refusedFees: 0, firstRefusedFee: null, firstRefusedFeeNode: null, nodes: [] };
-            let testnetStatistics:RunStatistics = { validatedResults: 0, withoutResult: 0, firstWithoutResult: null, refusedFees: 0, firstRefusedFee: null, firstRefusedFeeNode: null, nodes: [] };
+            let mainnetStatistics:RunStatistics = this.newRunStatistics();
+            let testnetStatistics:RunStatistics = this.newRunStatistics();
 
             for(let i = 0; i < escrows.length; i++) {
                 try {
@@ -170,10 +190,13 @@ export class EscrowExecutor {
 
                     //the job keeps the connection it started with until it ends
                     let nodes:NodePool<Client> = !escrows[i].testnet ? this.mainnetNodes : this.testnetNodes;
-                    let job:EscrowFinishJob = { client: nodes.client, node: nodes.url, abandoned: false };
+                    let job:EscrowFinishJob = { client: nodes.client, node: nodes.url, confirmationNode: nodes.confirmationUrl, abandoned: false };
 
                     if(!statistics.nodes.includes(job.node))
                         statistics.nodes.push(job.node);
+
+                    if(!statistics.confirmationNodes.includes(job.confirmationNode))
+                        statistics.confirmationNodes.push(job.confirmationNode);
 
                     let execution:EscrowFinishExecution = await this.withTimeout(this.executeEscrowFinish(escrows[i], job), this.executionTimeoutMs);
 
@@ -193,9 +216,13 @@ export class EscrowExecutor {
                     if(execution.refusedFee != null)
                         this.countRefusedFee(statistics, execution.refusedFee, job.node);
 
-                    if(execution.transactionResult != null)
+                    //a release which the second node did not confirm has its own alert
+                    if(execution.notConfirmed != null)
+                        this.countNotConfirmed(statistics, escrows[i], execution.notConfirmed);
+
+                    if(execution.transactionResult != null || execution.alreadyReleased)
                         statistics.validatedResults++;
-                    else if(EscrowFinishOutcome.UNKNOWN === execution.outcome && execution.refusedFee == null)
+                    else if(EscrowFinishOutcome.UNKNOWN === execution.outcome && execution.refusedFee == null && execution.notConfirmed == null)
                         this.countJobWithoutResult(statistics, escrows[i]);
 
                     if(EscrowFinishOutcome.DONE === execution.outcome)
@@ -212,6 +239,7 @@ export class EscrowExecutor {
 
             this.alertRunWithoutResult(mainnetStatistics, testnetStatistics);
             this.alertRefusedFees(mainnetStatistics, testnetStatistics);
+            this.alertNotConfirmed(mainnetStatistics, testnetStatistics);
         } catch(err) {
             console.log("error in escrow execution run: " + (err && err.message ? err.message : JSON.stringify(err)));
         } finally {
@@ -245,6 +273,41 @@ export class EscrowExecutor {
 
     private describeId(id: any): string {
         return id instanceof ObjectId ? "ObjectId(" + id.toHexString() + ")" : clean(id, 100);
+    }
+
+    private newRunStatistics(): RunStatistics {
+        return { validatedResults: 0, withoutResult: 0, firstWithoutResult: null, refusedFees: 0, firstRefusedFee: null, firstRefusedFeeNode: null,
+                 secondNodeHasEscrow: 0, secondNodeWithoutAnswer: 0, firstNotConfirmed: null, nodes: [], confirmationNodes: [] };
+    }
+
+    private countNotConfirmed(statistics: RunStatistics, escrow: EscrowFinishDb, state: EscrowState): void {
+        if(EscrowState.EXISTS === state)
+            statistics.secondNodeHasEscrow++;
+        else
+            statistics.secondNodeWithoutAnswer++;
+
+        if(!statistics.firstNotConfirmed)
+            statistics.firstNotConfirmed = escrow;
+    }
+
+    //a node reported an escrow as gone (successful release, or already gone before the release) and the second node did not confirm it.
+    //the jobs stay in the database; no transaction is sent for them while the first node reports the escrow as gone. One line per run
+    private alertNotConfirmed(mainnetStatistics: RunStatistics, testnetStatistics: RunStatistics): void {
+        let networks:string[] = [];
+
+        [{ network: "mainnet", statistics: mainnetStatistics }, { network: "testnet", statistics: testnetStatistics }].forEach(entry => {
+            let statistics:RunStatistics = entry.statistics;
+
+            if(statistics.secondNodeHasEscrow + statistics.secondNodeWithoutAnswer == 0)
+                return;
+
+            networks.push(entry.network + " (nodes " + statistics.nodes.join(", ") + ", confirmed by " + statistics.confirmationNodes.join(", ") + "): "
+                + statistics.secondNodeHasEscrow + " job(s) where the second node still has the escrow, " + statistics.secondNodeWithoutAnswer + " job(s) without an answer from the second node."
+                + " First one: account " + clean(String(statistics.firstNotConfirmed.account).split("|")[0], 60) + " with sequence " + clean(String(statistics.firstNotConfirmed.sequence), 20) + ".");
+        });
+
+        if(networks.length > 0)
+            alert("escrow release reported by a node but NOT confirmed by a second node. " + networks.join(" ") + " The jobs stay in the database. No transaction is sent for them as long as the node reports the escrow as gone. When the second node still has the escrow, check both nodes.");
     }
 
     private countJobWithoutResult(statistics: RunStatistics, escrow: EscrowFinishDb): void {
@@ -386,6 +449,18 @@ export class EscrowExecutor {
 
                 return { outcome: EscrowFinishOutcome.UNKNOWN, transactionResult: null };
             }
+
+            //is the escrow still there? An escrow which is already released (or cancelled) is not released again: no transaction.
+            //the job is removed when the second node confirms that the escrow is gone, otherwise it stays and is checked again with the next run
+            let owner:string = escrow.account;
+
+            if(EscrowState.GONE === await getEscrowState(apiToUse, owner, offerSequence, 'validated')) {
+                if(apiToUse.isConnected())
+                    await apiToUse.disconnect();
+
+                console.log("the escrow is not on the ledger anymore (node " + job.node + "). No transaction. Asking " + job.confirmationNode + " to confirm it.");
+                return await this.finishWhenConfirmed(job, owner, offerSequence, 'validated', null);
+            }
             
             let escrowFinish:EscrowFinish = {
                 Account: this.xrpl_address,
@@ -418,8 +493,16 @@ export class EscrowExecutor {
                 
             //only a validated transaction with a readable result code counts. Everything else is handled as 'not successful'
             let transactionResult:string = getValidatedTransactionResult(result);
+            let outcome:EscrowFinishOutcome = classifyEscrowFinishResult(transactionResult);
 
-            return { outcome: classifyEscrowFinishResult(transactionResult), transactionResult: transactionResult };
+            if(EscrowFinishOutcome.DONE !== outcome)
+                return { outcome: outcome, transactionResult: transactionResult };
+
+            //released, or the escrow was already gone (tecNO_TARGET). Before the job is deleted, a second node has to confirm that the escrow is gone,
+            //on the ledger of the transaction or a later one
+            let ledgerIndex:number | 'validated' = result && result.result && Number.isInteger(result.result.ledger_index) ? result.result.ledger_index : 'validated';
+
+            return await this.finishWhenConfirmed(job, owner, offerSequence, ledgerIndex, transactionResult);
         } catch(err) {
             console.log(err);
             //a connection problem says nothing about the escrow: keep the job and try again with the next run, it is not counted.
@@ -429,6 +512,51 @@ export class EscrowExecutor {
 
             //an error from the node without a validated result: counted, the job is parked after MAX_ERROR_ATTEMPTS
             return { outcome: EscrowFinishOutcome.UNKNOWN, transactionResult: null, nodeError: clean(err && err.message ? err.message : err, 200) };
+        }
+    }
+
+    //the job is done (deleted) only when the second node confirms that the escrow is gone. Otherwise it stays in the database:
+    //not counted as failed attempt, and the next run checks the escrow again before it sends a transaction
+    private async finishWhenConfirmed(job: EscrowFinishJob, owner: string, offerSequence: number, ledgerIndex: number | 'validated', transactionResult: string): Promise<EscrowFinishExecution> {
+        let state:EscrowState = await this.getEscrowStateOnSecondNode(job.confirmationNode, owner, offerSequence, ledgerIndex);
+
+        if(EscrowState.GONE === state) {
+            console.log("confirmed by " + job.confirmationNode + ": the escrow is not on the ledger anymore. The job is removed.");
+            return { outcome: EscrowFinishOutcome.DONE, transactionResult: transactionResult, alreadyReleased: transactionResult == null };
+        }
+
+        console.log((EscrowState.EXISTS === state ? "NOT confirmed: " + job.confirmationNode + " still has the escrow." : "NOT confirmed: no answer from " + job.confirmationNode + ".") + " The job stays in the database.");
+        return { outcome: EscrowFinishOutcome.UNKNOWN, transactionResult: transactionResult, notConfirmed: state };
+    }
+
+    //the state of the escrow on the second node, over its own connection. UNKNOWN when there is no clear answer after some tries
+    //(its ledger is not there yet, connection problem, ...)
+    private async getEscrowStateOnSecondNode(node: string, owner: string, offerSequence: number, ledgerIndex: number | 'validated'): Promise<EscrowState> {
+        let client:Client = new Client(node);
+
+        try {
+            for(let i = 1; i <= CONFIRMATION_TRIES; i++) {
+                try {
+                    if(!client.isConnected())
+                        await client.connect();
+
+                    return await getEscrowState(client, owner, offerSequence, ledgerIndex);
+                } catch(err) {
+                    console.log("confirmation on " + node + ", try " + i + " of " + CONFIRMATION_TRIES + ": " + clean(err && err.message ? err.message : err, 200));
+
+                    if(i < CONFIRMATION_TRIES)
+                        await new Promise(resolve => setTimeout(resolve, CONFIRMATION_PAUSE_MS));
+                }
+            }
+
+            return EscrowState.UNKNOWN;
+        } finally {
+            try {
+                if(client.isConnected())
+                    await client.disconnect();
+            } catch(err) {
+                //the connection is not used anymore
+            }
         }
     }
 

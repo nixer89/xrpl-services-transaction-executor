@@ -53,6 +53,11 @@ export class NodePool<C> {
         return this.currentClient;
     }
 
+    //the node which confirms what the current node reported: the next node of the list. With only one node it is the same node
+    get confirmationUrl(): string {
+        return this.urls[(this.index + 1) % this.urls.length];
+    }
+
     //the node of 'failedClient' failed (connection problem, no answer in time): the following jobs work with the next node of the list,
     //over a new connection (with only one node: a new connection to the same node).
     //nothing happens when the jobs already work with another connection. Returns true when it switched
