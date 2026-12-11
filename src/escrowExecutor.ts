@@ -11,6 +11,7 @@ import { isFeeWithinLimit } from './util/fee';
 import { EscrowAccount, isValidEscrowRecord, parseEscrowAccount, toSequenceNumber } from './util/validation';
 import { walletFromSeed } from './util/wallet';
 import { selectJobsForRun } from './util/schedule';
+import { NodePool } from './util/nodes';
 import { Escrow } from 'xrpl/dist/npm/models/ledger';
 
 require('log-timestamp');
@@ -24,12 +25,15 @@ interface EscrowFinishExecution {
     //set when the node asked for a fee above MAX_FEE_DROPS: the fee it asked for. Nothing was signed
     refusedFee?: string,
     //set when the attempt ended with an error from the node and without a validated transaction result (not a connection problem)
-    nodeError?: string
+    nodeError?: string,
+    //set when the attempt ended with a connection problem: the next jobs use the next node
+    connectionProblem?: boolean
 }
 
-//one release job while it is executed: the connection it works with, and if the run has stopped waiting for it
+//one release job while it is executed: the connection it works with, its node, and if the run has stopped waiting for it
 interface EscrowFinishJob {
     client: Client,
+    node: string,
     abandoned: boolean
 }
 
@@ -42,7 +46,10 @@ interface RunStatistics {
     firstWithoutResult: EscrowFinishDb,
     //jobs which were not signed because the node asked for a fee above MAX_FEE_DROPS
     refusedFees: number,
-    firstRefusedFee: string
+    firstRefusedFee: string,
+    firstRefusedFeeNode: string,
+    //the nodes the jobs of this run worked with
+    nodes: string[]
 }
 
 //no single release job is allowed to block the execution for longer than this
@@ -50,12 +57,10 @@ const ESCROW_EXECUTION_TIMEOUT_MS:number = 10 * 60 * 1000;
 
 export class EscrowExecutor {
 
-    server:string = 'wss://s2.ripple.com';
-    server_test:string ='wss://s.altnet.rippletest.net:51233';
     xrpl_address:string = config.XRPL_ADDRESS;
 
-    api:Client;
-    api_test:Client;
+    mainnetNodes:NodePool<Client>;
+    testnetNodes:NodePool<Client>;
     db:DB = new DB();
     wallet:Wallet;
     executionRunning:boolean = false;
@@ -71,8 +76,10 @@ export class EscrowExecutor {
         if(this.wallet.classicAddress !== this.xrpl_address)
             console.log("INFO: the signing key does not belong to XRPL_ADDRESS (" + this.xrpl_address + "). The transactions of XRPL_ADDRESS are signed with it as regular key.");
     
-        this.api = new Client(this.server);
-        this.api_test = new Client(this.server_test);
+        this.mainnetNodes = new NodePool<Client>("mainnet", config.XRPL_NODES_MAINNET, url => new Client(url));
+        this.testnetNodes = new NodePool<Client>("testnet", config.XRPL_NODES_TESTNET, url => new Client(url));
+
+        console.log("mainnet nodes: " + this.mainnetNodes.urls.join(", ") + " | testnet nodes: " + this.testnetNodes.urls.join(", "));
         
         await this.db.initDb("escrowExecutor");
         await this.db.ensureIndexes();
@@ -159,29 +166,37 @@ export class EscrowExecutor {
             if(validEscrows.length > 0)
                 console.log(validEscrows.length + " due release job(s), " + escrows.length + " executed in this run (" + escrows.filter(escrow => !escrow.testnet).length + " mainnet, " + escrows.filter(escrow => escrow.testnet).length + " testnet). The others wait for their next attempt or for a later run.");
 
-            let mainnetStatistics:RunStatistics = { validatedResults: 0, withoutResult: 0, firstWithoutResult: null, refusedFees: 0, firstRefusedFee: null };
-            let testnetStatistics:RunStatistics = { validatedResults: 0, withoutResult: 0, firstWithoutResult: null, refusedFees: 0, firstRefusedFee: null };
+            let mainnetStatistics:RunStatistics = { validatedResults: 0, withoutResult: 0, firstWithoutResult: null, refusedFees: 0, firstRefusedFee: null, firstRefusedFeeNode: null, nodes: [] };
+            let testnetStatistics:RunStatistics = { validatedResults: 0, withoutResult: 0, firstWithoutResult: null, refusedFees: 0, firstRefusedFee: null, firstRefusedFeeNode: null, nodes: [] };
 
             for(let i = 0; i < escrows.length; i++) {
                 try {
                     let statistics:RunStatistics = !escrows[i].testnet ? mainnetStatistics : testnetStatistics;
 
                     //the job keeps the connection it started with until it ends
-                    let job:EscrowFinishJob = { client: !escrows[i].testnet ? this.api : this.api_test, abandoned: false };
+                    let nodes:NodePool<Client> = !escrows[i].testnet ? this.mainnetNodes : this.testnetNodes;
+                    let job:EscrowFinishJob = { client: nodes.client, node: nodes.url, abandoned: false };
+
+                    if(!statistics.nodes.includes(job.node))
+                        statistics.nodes.push(job.node);
+
                     let execution:EscrowFinishExecution = await this.withTimeout(this.executeEscrowFinish(escrows[i], job), this.executionTimeoutMs);
 
                     if(!execution) {
                         //no result in time: the run goes on without this job. It stays in the database and is tried again with the next run
                         job.abandoned = true;
-                        this.replaceClient(escrows[i], job.client);
-                        console.log("no result after " + (this.executionTimeoutMs/1000) + " seconds for escrow " + clean(String(escrows[i].account).split("|")[0], 60) + " with sequence " + clean(String(escrows[i].sequence), 20) + ". Not waiting for it anymore, the next jobs get a new connection.");
+                        console.log("no result after " + (this.executionTimeoutMs/1000) + " seconds for escrow " + clean(String(escrows[i].account).split("|")[0], 60) + " with sequence " + clean(String(escrows[i].sequence), 20) + ". Not waiting for it anymore.");
+                        this.switchNode(nodes, job, "no result in time");
                         this.countJobWithoutResult(statistics, escrows[i]);
                         continue;
                     }
 
+                    if(execution.connectionProblem)
+                        this.switchNode(nodes, job, "connection problem");
+
                     //a refused fee has its own alert. Such a job is not counted as job without result
                     if(execution.refusedFee != null)
-                        this.countRefusedFee(statistics, execution.refusedFee);
+                        this.countRefusedFee(statistics, execution.refusedFee, job.node);
 
                     if(execution.transactionResult != null)
                         statistics.validatedResults++;
@@ -251,10 +266,10 @@ export class EscrowExecutor {
         let networks:string[] = [];
 
         if(mainnetStatistics.withoutResult > 0 && mainnetStatistics.validatedResults == 0)
-            networks.push(this.describeJobsWithoutResult("mainnet", this.server, mainnetStatistics));
+            networks.push(this.describeJobsWithoutResult("mainnet", mainnetStatistics.nodes.join(", "), mainnetStatistics));
 
         if(testnetStatistics.withoutResult > 0 && testnetStatistics.validatedResults == 0)
-            networks.push(this.describeJobsWithoutResult("testnet", this.server_test, testnetStatistics));
+            networks.push(this.describeJobsWithoutResult("testnet", testnetStatistics.nodes.join(", "), testnetStatistics));
 
         if(networks.length > 0)
             alert("escrow execution run without a single validated transaction result. " + networks.join(" ") + " The jobs stay in the database and are tried again. Check the signing key, the balance of XRPL_ADDRESS and the connection to the node.");
@@ -266,11 +281,13 @@ export class EscrowExecutor {
         return network + " (" + server + "): " + statistics.withoutResult + " due job(s) tried, none has a result. First one: account " + clean(String(firstJob.account).split("|")[0], 60) + " with sequence " + clean(String(firstJob.sequence), 20) + ".";
     }
 
-    private countRefusedFee(statistics: RunStatistics, fee: string): void {
+    private countRefusedFee(statistics: RunStatistics, fee: string, node: string): void {
         statistics.refusedFees++;
 
-        if(statistics.firstRefusedFee == null)
+        if(statistics.firstRefusedFee == null) {
             statistics.firstRefusedFee = fee;
+            statistics.firstRefusedFeeNode = node;
+        }
     }
 
     //the node asked for a fee above MAX_FEE_DROPS: nothing was signed. One line per run, as long as it stays like this
@@ -278,10 +295,10 @@ export class EscrowExecutor {
         let networks:string[] = [];
 
         if(mainnetStatistics.refusedFees > 0)
-            networks.push(this.describeRefusedFees("mainnet", this.server, mainnetStatistics));
+            networks.push(this.describeRefusedFees("mainnet", mainnetStatistics.firstRefusedFeeNode, mainnetStatistics));
 
         if(testnetStatistics.refusedFees > 0)
-            networks.push(this.describeRefusedFees("testnet", this.server_test, testnetStatistics));
+            networks.push(this.describeRefusedFees("testnet", testnetStatistics.firstRefusedFeeNode, testnetStatistics));
 
         if(networks.length > 0)
             alert("transaction fee asked by the node is above MAX_FEE_DROPS (" + config.MAX_FEE_DROPS + " drops). Nothing was signed. " + networks.join(" ") + " The jobs stay in the database, the attempts are not counted as failed. Check the node.");
@@ -335,19 +352,14 @@ export class EscrowExecutor {
         return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
     }
 
-    //a job which is not waited for anymore still works with its connection and closes it when it ends, at any later time.
-    //the following jobs must not share this connection: they get a new one and the old one is closed
-    private replaceClient(escrow: EscrowFinishDb, oldClient: Client): void {
-        if(!escrow.testnet) {
-            if(this.api === oldClient)
-                this.api = new Client(this.server);
-        } else {
-            if(this.api_test === oldClient)
-                this.api_test = new Client(this.server_test);
-        }
+    //the node of the job failed (connection problem, no result in time): the following jobs of this network work with the next node of the list, over a new connection.
+    //a job which is not waited for anymore still works with its connection and closes it when it ends, at any later time. The old connection is closed here as well
+    private switchNode(nodes: NodePool<Client>, job: EscrowFinishJob, reason: string): void {
+        if(nodes.switchToNextNode(job.client))
+            console.log(nodes.network + " node " + job.node + ": " + reason + ". The next jobs use " + nodes.url + ".");
 
         try {
-            oldClient.disconnect().catch(() => { /* the old connection is not used anymore */ });
+            job.client.disconnect().catch(() => { /* the old connection is not used anymore */ });
         } catch(err) {
             //the old connection is not used anymore
         }
@@ -427,9 +439,10 @@ export class EscrowExecutor {
             return { outcome: classifyEscrowFinishResult(transactionResult), transactionResult: transactionResult };
         } catch(err) {
             console.log(err);
-            //a connection problem says nothing about the escrow: keep the job and try again with the next run, it is not counted
+            //a connection problem says nothing about the escrow: keep the job and try again with the next run, it is not counted.
+            //the next jobs use the next node
             if(isConnectionError(err))
-                return { outcome: EscrowFinishOutcome.UNKNOWN, transactionResult: null };
+                return { outcome: EscrowFinishOutcome.UNKNOWN, transactionResult: null, connectionProblem: true };
 
             //an error from the node without a validated result (mainnet and testnet): counted, the job is parked after MAX_ERROR_ATTEMPTS
             return { outcome: EscrowFinishOutcome.UNKNOWN, transactionResult: null, nodeError: clean(err && err.message ? err.message : err, 200) };
@@ -457,10 +470,12 @@ export class EscrowExecutor {
                 type: 'escrow'
             };
 
-            if(!this.api.isConnected())
-                await this.api.connect();
+            let api:Client = this.mainnetNodes.client;
 
-            let response = await this.api.request(accObjectsRequest);
+            if(!api.isConnected())
+                await api.connect();
+
+            let response = await api.request(accObjectsRequest);
 
             if(response && response.result && Array.isArray(response.result.account_objects)) {
                 for(let i = 0; i < response.result.account_objects.length; i++) {
@@ -471,7 +486,7 @@ export class EscrowExecutor {
                         transaction: escrow.PreviousTxnID
                     };
 
-                    let txResponse = await this.api.request(requestTransaction);
+                    let txResponse = await api.request(requestTransaction);
 
                     //api version 2: the transaction fields are in 'tx_json'
                     let transaction = txResponse && txResponse.result ? txResponse.result.tx_json : null;

@@ -1,5 +1,7 @@
 //all settings are read from the environment. validateConfig() is called before the server starts
 
+import { parseNodeList } from './nodes';
+
 //address and port to listen on. The backend runs on the same host, so the default is loopback only
 export const SERVER_HOST:string = process.env.SERVER_HOST || '127.0.0.1';
 export const SERVER_PORT:number = process.env.SERVER_PORT ? Number(process.env.SERVER_PORT) : 4021;
@@ -17,6 +19,12 @@ export const DB_IP:string = process.env.DB_IP || '127.0.0.1';
 export const MONGO_URL:string = process.env.MONGO_URL || ('mongodb://' + DB_IP + ':27017');
 
 export const FASTIFY_LOG_FILE:string = process.env.FASTIFY_LOG_FILE || '/home/ubuntu/fastify-logs/fastify.log';
+
+//nodes of each network: comma separated list of 'wss://' addresses. The first one is used, the next one when it fails
+export const DEFAULT_NODES_MAINNET:string[] = ['wss://s2.ripple.com', 'wss://xrplcluster.com'];
+export const DEFAULT_NODES_TESTNET:string[] = ['wss://s.altnet.rippletest.net:51233', 'wss://testnet.xrpl-labs.com'];
+export const XRPL_NODES_MAINNET:string[] = parseNodeList(process.env.XRPL_NODES_MAINNET, DEFAULT_NODES_MAINNET);
+export const XRPL_NODES_TESTNET:string[] = parseNodeList(process.env.XRPL_NODES_TESTNET, DEFAULT_NODES_TESTNET);
 
 //a release job is parked (kept in the database, but not executed anymore) after this number of failed attempts.
 //only attempts which came back with a transaction result are counted, connection problems are not.
@@ -73,6 +81,12 @@ export function validateConfig(): string[] {
 
     if(!Number.isInteger(MAX_ERROR_ATTEMPTS) || MAX_ERROR_ATTEMPTS < 1)
         errors.push("MAX_ERROR_ATTEMPTS is not a positive number");
+
+    if(!XRPL_NODES_MAINNET)
+        errors.push("XRPL_NODES_MAINNET has to be a comma separated list of different wss:// addresses (at most 10)");
+
+    if(!XRPL_NODES_TESTNET)
+        errors.push("XRPL_NODES_TESTNET has to be a comma separated list of different wss:// addresses (at most 10)");
 
     if(!Number.isSafeInteger(MAX_FEE_DROPS) || MAX_FEE_DROPS < 1)
         errors.push("MAX_FEE_DROPS is not a positive whole number");
