@@ -44,7 +44,7 @@ export class DB {
                 return {success: true};
             } else if(existingEscrow.parked === true) {
                 //the escrow was parked after too many failed attempts. Adding it again puts it back into the execution, with a new counter
-                let updateResult = await this.escrowFinishCollection.updateMany(filter, {$unset: {parked: "", parkedAt: "", failedAttempts: "", lastResult: ""}});
+                let updateResult = await this.escrowFinishCollection.updateMany(filter, {$unset: {parked: "", parkedAt: "", failedAttempts: "", lastResult: "", lastAttemptAt: ""}});
                 let rearmed:boolean = updateResult && updateResult.matchedCount >= 1;
 
                 console.log("escrow already in the system and parked. " + (rearmed ? "It is executed again with the next run." : "It could NOT be put back into the execution."));
@@ -89,7 +89,7 @@ export class DB {
         try {
             //console.log("[DB]: getEscrowFinishByAccount: account: " + account);
             //the fields which are only used by the executor are not part of the api response
-            let mongoResult:EscrowFinishDb[] = await this.escrowFinishCollection.find({account: account, testnet: testnet}, {projection: {failedAttempts: 0, lastResult: 0, parked: 0, parkedAt: 0}}).sort({finishafter: -1}).toArray();
+            let mongoResult:EscrowFinishDb[] = await this.escrowFinishCollection.find({account: account, testnet: testnet}, {projection: {failedAttempts: 0, lastResult: 0, lastAttemptAt: 0, parked: 0, parkedAt: 0}}).sort({finishafter: -1}).toArray();
 
             if(mongoResult)
                 return mongoResult;
@@ -137,15 +137,15 @@ export class DB {
         }
     }
 
-    //stores the number of failed attempts and the last transaction result. 'park' takes the escrow out of the execution
-    async setFailedAttempts(account: string, sequence: number, testnet: boolean, failedAttempts: number, lastResult: string, park: boolean): Promise<boolean> {
+    //stores the number of failed attempts, the last transaction result and the time of the attempt. 'park' takes the escrow out of the execution
+    async setFailedAttempts(account: string, sequence: number, testnet: boolean, failedAttempts: number, lastResult: string, park: boolean, attemptAt: Date): Promise<boolean> {
         if(!isValidEscrowKey(account, sequence, testnet)) {
             refuseInvalidKey("setFailedAttempts");
             return false;
         }
 
         try {
-            let fieldsToSet:any = {failedAttempts: failedAttempts, lastResult: lastResult};
+            let fieldsToSet:any = {failedAttempts: failedAttempts, lastResult: lastResult, lastAttemptAt: attemptAt};
 
             if(park) {
                 fieldsToSet.parked = true;
