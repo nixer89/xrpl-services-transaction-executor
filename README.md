@@ -16,6 +16,7 @@ Executes the `EscrowFinish` transactions of time-locked escrows on Xahau which a
 | `DB_IP` | no | `127.0.0.1` | Database host, used when `MONGO_URL` is not set |
 | `FASTIFY_LOG_FILE` | no | `/home/ubuntu/fastify-logs/fastify.log` | Log file of the api |
 | `MAX_FAILED_ATTEMPTS` | no | `24` | A job is parked after this number of failed attempts. The first 3 attempts are made at every run (every 5 minutes), after that one per hour |
+| `MAX_ERROR_ATTEMPTS` | no | `288` | A job is parked after this number of attempts which ended with an error from the node and without a validated result (connection problems and timeouts are not counted) |
 | `MAX_FEE_DROPS` | no | `100000` | Highest fee in drops a transaction is signed with (100000 = 0.1 XAH). A transaction for which the node asks a higher fee is not signed |
 
 ## Release runs
@@ -24,7 +25,7 @@ A run starts every 5 minutes and executes the jobs whose release time has passed
 
 - All due mainnet jobs first, then at most 10 testnet jobs (those not tried for the longest time first).
 - One transaction per job and run. A job with a failed attempt is tried at every run for its first 3 failed attempts, after that once per hour.
-- A job is parked after `MAX_FAILED_ATTEMPTS` failed attempts. A parked job stays in the database and is executed again when it is added again through the api.
+- A job is parked after `MAX_FAILED_ATTEMPTS` failed attempts, or after `MAX_ERROR_ATTEMPTS` attempts with an error from the node. A parked job stays in the database and is executed again when it is added again through the api.
 
 ## Build and test
 

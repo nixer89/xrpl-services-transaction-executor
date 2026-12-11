@@ -23,6 +23,10 @@ export const FASTIFY_LOG_FILE:string = process.env.FASTIFY_LOG_FILE || '/home/ub
 //the first FAILED_ATTEMPTS_AT_EVERY_RUN attempts are made at every run (every 5 minutes), after that one attempt per hour: 24 = about 1 day
 export const MAX_FAILED_ATTEMPTS:number = process.env.MAX_FAILED_ATTEMPTS ? Number(process.env.MAX_FAILED_ATTEMPTS) : 24;
 
+//a release job is parked after this number of attempts which ended with an error from the node, without a validated transaction result
+//(e.g. 'too busy', transaction not included in a ledger). Connection problems and timeouts are not counted. One per run: 288 = about 1 day
+export const MAX_ERROR_ATTEMPTS:number = process.env.MAX_ERROR_ATTEMPTS ? Number(process.env.MAX_ERROR_ATTEMPTS) : 288;
+
 //a release job with a failed attempt is tried again at every run until it has this number of failed attempts.
 //after that it is tried once per RETRY_INTERVAL_AFTER_FAILURES_MS
 export const FAILED_ATTEMPTS_AT_EVERY_RUN:number = 3;
@@ -66,6 +70,9 @@ export function validateConfig(): string[] {
 
     if(!Number.isInteger(MAX_FAILED_ATTEMPTS) || MAX_FAILED_ATTEMPTS < 1)
         errors.push("MAX_FAILED_ATTEMPTS is not a positive number");
+
+    if(!Number.isInteger(MAX_ERROR_ATTEMPTS) || MAX_ERROR_ATTEMPTS < 1)
+        errors.push("MAX_ERROR_ATTEMPTS is not a positive number");
 
     if(!Number.isSafeInteger(MAX_FEE_DROPS) || MAX_FEE_DROPS < 1)
         errors.push("MAX_FEE_DROPS is not a positive whole number");
