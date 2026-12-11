@@ -20,8 +20,16 @@ export const FASTIFY_LOG_FILE:string = process.env.FASTIFY_LOG_FILE || '/home/ub
 
 //a release job is parked (kept in the database, but not executed anymore) after this number of failed attempts.
 //only attempts which came back with a transaction result are counted, connection problems are not.
-//one attempt is counted per run and there is a run every 5 minutes: 288 = about 24 hours
-export const MAX_FAILED_ATTEMPTS:number = process.env.MAX_FAILED_ATTEMPTS ? Number(process.env.MAX_FAILED_ATTEMPTS) : 288;
+//the first FAILED_ATTEMPTS_AT_EVERY_RUN attempts are made at every run (every 5 minutes), after that one attempt per hour: 24 = about 1 day
+export const MAX_FAILED_ATTEMPTS:number = process.env.MAX_FAILED_ATTEMPTS ? Number(process.env.MAX_FAILED_ATTEMPTS) : 24;
+
+//a release job with a failed attempt is tried again at every run until it has this number of failed attempts.
+//after that it is tried once per RETRY_INTERVAL_AFTER_FAILURES_MS
+export const FAILED_ATTEMPTS_AT_EVERY_RUN:number = 3;
+export const RETRY_INTERVAL_AFTER_FAILURES_MS:number = 60 * 60 * 1000;
+
+//each run executes all due mainnet jobs first, then at most this number of testnet jobs
+export const MAX_TESTNET_JOBS_PER_RUN:number = 10;
 
 //highest transaction fee (in drops) a release transaction is signed with. The fee comes from the node: a transaction with a higher fee is not signed.
 //default 100000 drops = 0.1 XRP (0.1 XAH). Only digits are accepted, everything else makes validateConfig() fail

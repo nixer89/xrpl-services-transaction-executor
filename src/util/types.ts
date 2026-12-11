@@ -10,6 +10,8 @@ export interface EscrowFinishDb {
     failedAttempts?: number,
     //transaction result of the last failed attempt
     lastResult?: string,
+    //start of the run with the last counted attempt. Decides when the next attempt is due
+    lastAttemptAt?: Date,
     //a parked job stays in the database but is not executed anymore
     parked?: boolean,
     parkedAt?: Date

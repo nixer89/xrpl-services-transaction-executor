@@ -48,7 +48,7 @@ test('deleteEscrowFinish refuses an object as filter value', async () => {
 test('setFailedAttempts refuses an object as filter value', async () => {
     for(let key of INVALID_KEYS) {
         let { db, calls } = dbWithFakeCollection();
-        assert.strictEqual(await db.setFailedAttempts(key[0], key[1], key[2], 1, "tecNO_PERMISSION", true), false);
+        assert.strictEqual(await db.setFailedAttempts(key[0], key[1], key[2], 1, "tecNO_PERMISSION", true, new Date()), false);
         assert.deepStrictEqual(calls, []);
     }
 });
@@ -80,7 +80,7 @@ test('valid values reach the database as plain filter', async () => {
     let { db, calls } = dbWithFakeCollection();
     assert.strictEqual(await db.deleteEscrowFinish(ADDRESS, 5, true), true);
     //old entries have the sequence as string of digits
-    assert.strictEqual(await db.setFailedAttempts(ADDRESS + "|[]", "5" as any, false, 1, "tecNO_PERMISSION", false), true);
+    assert.strictEqual(await db.setFailedAttempts(ADDRESS + "|[]", "5" as any, false, 1, "tecNO_PERMISSION", false, new Date()), true);
 
     assert.deepStrictEqual(calls[0], { name: "deleteMany", args: [{ account: ADDRESS, sequence: 5, testnet: true }] });
     assert.deepStrictEqual(calls[1].args[0], { account: ADDRESS + "|[]", sequence: "5", testnet: false });
@@ -98,7 +98,7 @@ test('saveEscrow: one upsert, a parked job is put back, an existing job is left 
     let parked = dbWithFakeCollection();
     (parked.db.escrowFinishCollection as any).findOneAndUpdate = async () => ({ account: ADDRESS, sequence: 5, testnet: false, parked: true });
     assert.deepStrictEqual(await parked.db.saveEscrow({ account: ADDRESS, sequence: 5, testnet: false, finishafter: finishafter }), { success: true });
-    assert.deepStrictEqual(parked.calls, [{ name: "updateMany", args: [{ account: ADDRESS, sequence: 5, testnet: false }, { $unset: { parked: "", parkedAt: "", failedAttempts: "", lastResult: "" } }] }]);
+    assert.deepStrictEqual(parked.calls, [{ name: "updateMany", args: [{ account: ADDRESS, sequence: 5, testnet: false }, { $unset: { parked: "", parkedAt: "", failedAttempts: "", lastResult: "", lastAttemptAt: "" } }] }]);
 
     //existing job: nothing else happens
     let existing = dbWithFakeCollection();

@@ -10,6 +10,7 @@ import { isConnectionError } from './util/connection';
 import { isFeeWithinLimit } from './util/fee';
 import { EscrowAccount, isValidEscrowRecord, parseEscrowAccount, toSequenceNumber } from './util/validation';
 import { walletFromSeed } from './util/wallet';
+import { selectJobsForRun } from './util/schedule';
 import { Escrow } from 'xrpl/dist/npm/models/ledger';
 
 require('log-timestamp');
@@ -127,10 +128,13 @@ export class EscrowExecutor {
         this.executionRunning = true;
 
         try {
+            //the start of the run decides which jobs are due, and it is stored as time of the attempt
+            let runStart:Date = new Date();
+
             //load escrows which had to be executed within the last our and execute them now
             let startDate:Date = new Date(0);
 
-            let endDate:Date = new Date();
+            let endDate:Date = new Date(runStart.getTime());
             endDate.setMinutes(endDate.getMinutes()-5);
 
             let loadedEscrows:EscrowFinishDb[] = await this.db.getEscrowFinishByDates(startDate, endDate);
@@ -141,7 +145,17 @@ export class EscrowExecutor {
                 return;
             }
 
-            let escrows:EscrowFinishDb[] = this.skipInvalidRecords(loadedEscrows);
+            let validEscrows:EscrowFinishDb[] = this.skipInvalidRecords(loadedEscrows);
+
+            //jobs with failed attempts wait for their next attempt. Mainnet jobs first, then a limited number of testnet jobs
+            let escrows:EscrowFinishDb[] = selectJobsForRun(validEscrows, runStart, {
+                failedAttemptsAtEveryRun: config.FAILED_ATTEMPTS_AT_EVERY_RUN,
+                retryIntervalMs: config.RETRY_INTERVAL_AFTER_FAILURES_MS,
+                maxTestnetJobs: config.MAX_TESTNET_JOBS_PER_RUN
+            });
+
+            if(validEscrows.length > 0)
+                console.log(validEscrows.length + " due release job(s), " + escrows.length + " executed in this run (" + escrows.filter(escrow => !escrow.testnet).length + " mainnet, " + escrows.filter(escrow => escrow.testnet).length + " testnet). The others wait for their next attempt or for a later run.");
 
             let mainnetStatistics:RunStatistics = { validatedResults: 0, withoutResult: 0, firstWithoutResult: null, refusedFees: 0, firstRefusedFee: null };
             let testnetStatistics:RunStatistics = { validatedResults: 0, withoutResult: 0, firstWithoutResult: null, refusedFees: 0, firstRefusedFee: null };
@@ -175,7 +189,7 @@ export class EscrowExecutor {
                     if(EscrowFinishOutcome.DONE === execution.outcome)
                         await this.db.deleteEscrowFinish(escrows[i].account, escrows[i].sequence, escrows[i].testnet);
                     else if(EscrowFinishOutcome.FAILED === execution.outcome)
-                        await this.handleFailedAttempt(escrows[i], execution.transactionResult || execution.error);
+                        await this.handleFailedAttempt(escrows[i], execution.transactionResult || execution.error, runStart);
                 } catch(err) {
                     //one escrow must not stop the others
                     console.log("error executing escrow " + clean(String(escrows[i].account).split("|")[0], 60) + " with sequence " + clean(String(escrows[i].sequence), 20) + ": " + clean(err && err.message ? err.message : err));
@@ -275,11 +289,11 @@ export class EscrowExecutor {
 
     //only executions which came back with a failed transaction result are counted (no connection errors).
     //after MAX_FAILED_ATTEMPTS the escrow is parked: it stays in the database but is not executed anymore
-    private async handleFailedAttempt(escrow: EscrowFinishDb, transactionResult: string): Promise<void> {
+    private async handleFailedAttempt(escrow: EscrowFinishDb, transactionResult: string, attemptAt: Date): Promise<void> {
         let failedAttempts:number = (Number.isInteger(escrow.failedAttempts) && escrow.failedAttempts > 0 ? escrow.failedAttempts : 0) + 1;
         let park:boolean = failedAttempts >= config.MAX_FAILED_ATTEMPTS;
 
-        let stored:boolean = await this.db.setFailedAttempts(escrow.account, escrow.sequence, escrow.testnet, failedAttempts, transactionResult, park);
+        let stored:boolean = await this.db.setFailedAttempts(escrow.account, escrow.sequence, escrow.testnet, failedAttempts, transactionResult, park, attemptAt);
 
         if(park) {
             let escrowInfo:string = "account: " + clean(String(escrow.account).split("|")[0], 60) + " | sequence: " + clean(String(escrow.sequence), 20) + " | testnet: " + clean(String(escrow.testnet), 10) + " | finishafter: " + clean(escrow.finishafter instanceof Date ? escrow.finishafter.toISOString() : String(escrow.finishafter), 40) + " | last result: " + clean(String(transactionResult), 60);
@@ -320,12 +334,13 @@ export class EscrowExecutor {
         }
     }
 
-    private async executeEscrowFinish(escrow: EscrowFinishDb, job: EscrowFinishJob, retry?: boolean): Promise<EscrowFinishExecution> {
+    //one attempt per run. A failed attempt is tried again with a later run (see selectJobsForRun)
+    private async executeEscrowFinish(escrow: EscrowFinishDb, job: EscrowFinishJob): Promise<EscrowFinishExecution> {
         try {
             console.log("preparing escrow: " + JSON.stringify(escrow));
 
             //old entries can have the sequence as string, but a transaction needs it as number.
-            //a job without a valid sequence can never be executed: failed attempt, no transaction and no second try
+            //a job without a valid sequence can never be executed: failed attempt and no transaction
             let offerSequence:number = toSequenceNumber(escrow.sequence);
 
             if(offerSequence == null) {
@@ -389,20 +404,8 @@ export class EscrowExecutor {
                 
             //only a validated transaction with a readable result code counts. Everything else is handled as 'not successful'
             let transactionResult:string = getValidatedTransactionResult(result);
-            let execution:EscrowFinishExecution = { outcome: classifyEscrowFinishResult(transactionResult), transactionResult: transactionResult };
 
-            if(EscrowFinishOutcome.DONE === execution.outcome || retry || job.abandoned)
-                return execution;
-
-            //not successful: try it a second time right away
-            let secondExecution:EscrowFinishExecution = await this.executeEscrowFinish(escrow, job, true);
-
-            //the run counts as failed attempt when at least one of the two transactions came back with a failure code.
-            //a fee refused in the second try is still reported
-            if(EscrowFinishOutcome.UNKNOWN === secondExecution.outcome && EscrowFinishOutcome.FAILED === execution.outcome)
-                return secondExecution.refusedFee != null ? { outcome: execution.outcome, transactionResult: execution.transactionResult, refusedFee: secondExecution.refusedFee } : execution;
-            else
-                return secondExecution;
+            return { outcome: classifyEscrowFinishResult(transactionResult), transactionResult: transactionResult };
         } catch(err) {
             console.log(err);
             //a connection problem says nothing about the escrow: keep the job and try again with the next run, also on testnet
