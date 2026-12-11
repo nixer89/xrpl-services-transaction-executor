@@ -2,8 +2,13 @@ import { MongoClient, Collection, DeleteResult } from 'mongodb';
 import { EscrowFinishDb } from './util/types';
 import * as config from './util/config';
 import { isValidEscrowKey } from './util/validation';
+import { alert, clean } from './util/alert';
 
 require('log-timestamp');
+
+//database and collection of the release jobs
+export const DB_NAME:string = 'XahauTransactionExecutor';
+export const ESCROW_FINISH_COLLECTION:string = 'EscrowFinish';
 
 export class DB {
 
@@ -11,7 +16,7 @@ export class DB {
 
     async initDb(from: string): Promise<void> {
         console.log("init mongodb from: " + from);
-        this.escrowFinishCollection = await this.getNewDbModel("EscrowFinish");
+        this.escrowFinishCollection = await this.getNewDbModel(ESCROW_FINISH_COLLECTION);
 
         //never continue without a database
         if(!this.escrowFinishCollection)
@@ -29,17 +34,17 @@ export class DB {
         }
 
         try {
-            let existingEscrows:EscrowFinishDb[] = await this.escrowFinishCollection.find({account: escrow.account, sequence: escrow.sequence, testnet: escrow.testnet}).toArray();
+            let filter:any = {account: escrow.account, sequence: escrow.sequence, testnet: escrow.testnet};
 
-            if(existingEscrows.length == 0) {
-                let insertResponse = await this.escrowFinishCollection.insertOne(escrow);
-                if(insertResponse.acknowledged && insertResponse.insertedId)
-                    return {success: true};
-                else
-                    return {success: false};
-            } else if(existingEscrows.some(existingEscrow => existingEscrow.parked === true)) {
+            //one atomic operation: the job is inserted only when it is not there yet, so two calls at the same moment can not both insert it.
+            //the result is the job as it was before, null when it was inserted now
+            let existingEscrow:EscrowFinishDb = await this.escrowFinishCollection.findOneAndUpdate(filter, {$setOnInsert: {finishafter: escrow.finishafter}}, {upsert: true, returnDocument: 'before'});
+
+            if(!existingEscrow) {
+                return {success: true};
+            } else if(existingEscrow.parked === true) {
                 //the escrow was parked after too many failed attempts. Adding it again puts it back into the execution, with a new counter
-                let updateResult = await this.escrowFinishCollection.updateMany({account: escrow.account, sequence: escrow.sequence, testnet: escrow.testnet}, {$unset: {parked: "", parkedAt: "", failedAttempts: "", lastResult: ""}});
+                let updateResult = await this.escrowFinishCollection.updateMany(filter, {$unset: {parked: "", parkedAt: "", failedAttempts: "", lastResult: ""}});
                 let rearmed:boolean = updateResult && updateResult.matchedCount >= 1;
 
                 console.log("escrow already in the system and parked. " + (rearmed ? "It is executed again with the next run." : "It could NOT be put back into the execution."));
@@ -192,12 +197,12 @@ export class DB {
             connection.on('error', ()=>{ console.log("[DB]: Connection to MongoDB could NOT be established") });
         
             if(connection) {
-                let existingCollections:Collection<any>[] = await connection.db('XahauTransactionExecutor').collections();
+                let existingCollections:Collection<any>[] = await connection.db(DB_NAME).collections();
                 //create collection if not exists
                 if(existingCollections.filter(collection => collection.collectionName === collectionName).length == 0)
-                    await connection.db('XahauTransactionExecutor').createCollection(collectionName);
+                    await connection.db(DB_NAME).createCollection(collectionName);
 
-                return connection.db('XahauTransactionExecutor').collection(collectionName);
+                return connection.db(DB_NAME).collection(collectionName);
             }
             else
                 return null;
@@ -219,6 +224,17 @@ export class DB {
         } catch(err) {
             console.log("ERR creating indexes");
             console.log(JSON.stringify(err));
+        }
+
+        try {
+            //one record per job (account, sequence, testnet). The keys are in a different order than in the index above on purpose:
+            //an index with the same keys can not be created a second time as unique one.
+            //it can not be created while the database has duplicated jobs: the service keeps running without it and tries again with the next start
+            await this.escrowFinishCollection.createIndex({testnet: 1, account: 1, sequence: 1}, {unique: true});
+        } catch(err) {
+            let duplicates:boolean = err && err.code === 11000;
+
+            alert("the unique index on account, sequence and testnet could not be created" + (duplicates ? " because the database has duplicated jobs (remove them with dist/scripts/removeDuplicateEscrows.js after a database dump)" : "") + ": " + clean(err && err.message ? err.message : err, 300) + ". The service keeps running without this index.");
         }
     }
 }
